@@ -1,82 +1,82 @@
-# AMD Power Gadget 中文语言包（本地化）实施计划
+# AMD Power Gadget Simplified Chinese Language Pack (Localization) Implementation Plan
 
 **Status**: ✅ Completed (completion time: 2026-10-23)
 **Created**: 2026-10-23
 
-## 任务目标与背景
+## Task Goal and Background
 
-AMD Power Gadget 应用目前全英文，无本地化基础设施（0 处 `NSLocalizedString`，仅 `Base.lproj/Main.storyboard`，`knownRegions` 只有 `en` + `Base`）。目标：添加简体中文语言包，系统语言为中文时应用自动显示中文，其他语言环境回退英文。
+The AMD Power Gadget app is currently all-English with no localization infrastructure (0 occurrences of `NSLocalizedString`, only `Base.lproj/Main.storyboard`, and `knownRegions` contains only `en` + `Base`). Goal: add a Simplified Chinese language pack so the app automatically displays Chinese when the system language is Chinese, and falls back to English in other locales.
 
-翻译要求：使用规范的计算机类专业用语；CPU 领域专有名词（P-State、SpeedShift、SMC、IPC、CCX 等）保留英文不译。
+Translation requirements: use standard computer-domain terminology; keep CPU-domain proper nouns (P-State, SpeedShift, SMC, IPC, CCX, etc.) in English untranslated.
 
-## 现状分析（调查结论）
+## Current-State Analysis (Findings)
 
-- 界面技术栈：Storyboard 驱动（AppKit），`NSMainStoryboardFile = Main`；Swift 代码仅做 IBOutlet 绑定与动态赋值。
-- 待翻译字符串规模：Storyboard 约 60–70 条（其中约一半为系统标准菜单项，系统自动本地化，跳过）；Swift 代码约 50 条（alert、状态栏菜单、动态格式化文本），涉及约 6–8 个文件。
-- 无按语言分支的逻辑需要清理；storyboard 内有一条遗留垃圾文本（`Family: 12 ddd deded...`），翻译时顺手清理。
+- UI tech stack: Storyboard-driven (AppKit), `NSMainStoryboardFile = Main`; Swift code only does IBOutlet binding and dynamic value assignment.
+- String volume to translate: about 60–70 strings in the Storyboard (about half are standard system menu items, localized automatically by the system and skipped); about 50 strings in Swift code (alerts, status bar menu, dynamically formatted text), across about 6–8 files.
+- No language-branched logic needs cleanup; the storyboard contains one leftover junk string (`Family: 12 ddd deded...`), which was cleaned up in passing during translation.
 
-## 任务拆解
+## Task Breakdown
 
-- [x] 1. 工程配置：`project.pbxproj` 的 `knownRegions` 加入 `zh-Hans`；新建 `zh-Hans.lproj` 目录 — 通过 `xcodebuild -exportLocalizations` / `-importLocalizations` 官方流程自动完成，未手写 pbxproj
-- [x] 2. Storyboard 本地化：`zh-Hans.lproj/Main.strings`（110 条，55 译 55 保留；系统标准菜单项 target=source 交给 AppKit 运行时本地化）；垃圾文本已清理（清空 title，运行时由 setupOverview 覆写）
-- [x] 3. 代码字符串本地化：`zh-Hans.lproj/Localizable.strings`（45 条，40 译 5 保留）；7 个 Swift 文件硬编码字符串改为 `NSLocalizedString`（key=英文原文，无 en.lproj，英文走 key 回退）；格式化串 `String(format:)` 化；顺手修正 `Ghz→GHz`、`Mhz→MHz`、`Storage:` 的 `%d→%@`（storageGB 为 String 的真 bug）
-- [x] 4. 构建验证：`xcodebuild` Release 构建通过；`.app` 内含 `zh-Hans.lproj/{Main,Localizable,InfoPlist}.strings`；语言选择验证 zh-Hans→中文、ja/fr→英文回退；`plutil -lint` 全部 OK
-- [x] 5. 外部审查：plan 审查通过（3 个前置条件均落实）；code 审查（review_code 两次超时，改走 chat 通道）发现 UInt64→`%d`/`%X` 32 位截断隐患（原代码既有写法），已对 CPUID 及 SMC 芯片 ID 参数加 `UInt32()` 强转（CPUID 架构上即 32 位），复建通过
+- [x] 1. Project configuration: add `zh-Hans` to `knownRegions` in `project.pbxproj`; create the `zh-Hans.lproj` directory — done automatically via the official `xcodebuild -exportLocalizations` / `-importLocalizations` flow, no hand-written pbxproj edits
+- [x] 2. Storyboard localization: `zh-Hans.lproj/Main.strings` (110 entries; 55 translated, 55 kept as-is; standard system menu items use target=source and are left to AppKit runtime localization); junk string cleaned up (title emptied; overwritten at runtime by setupOverview)
+- [x] 3. Code string localization: `zh-Hans.lproj/Localizable.strings` (45 entries; 40 translated, 5 kept); hardcoded strings in 7 Swift files converted to `NSLocalizedString` (key = English source text; no en.lproj, English falls back to the key); format strings converted to `String(format:)`; also fixed `Ghz→GHz`, `Mhz→MHz`, and `Storage:`'s `%d→%@` (storageGB being a String was a real bug)
+- [x] 4. Build verification: `xcodebuild` Release build passes; the `.app` contains `zh-Hans.lproj/{Main,Localizable,InfoPlist}.strings`; language selection verified — zh-Hans shows Chinese, ja/fr fall back to English; `plutil -lint` all OK
+- [x] 5. External review: plan review passed (all 3 preconditions satisfied); code review (review_code timed out twice, switched to the chat channel) found the UInt64→`%d`/`%X` 32-bit truncation hazard (pre-existing in the original code); `UInt32()` casts added for the CPUID and SMC chip ID arguments (CPUID is 32-bit by architecture); rebuild passed
 
-## 验收结果
+## Acceptance Results
 
-- 构建通过，无新增 warning/error。
-- 中文（zh-Hans）下窗口、菜单、按钮、alert 显示中文；英文及其他语言回退英文，与改动前一致。
-- 占位符校验脚本：Main.strings 110/110、Localizable.strings 45/45 说明符序列一致。
-- 遗留：未 git commit（待用户指示）；归档（docs/Task/Archive/2026-10/）随首次提交时一并处理。
+- Build passes with no new warnings/errors.
+- Under Chinese (zh-Hans), windows, menus, buttons, and alerts display Chinese; English and other languages fall back to English, unchanged from before.
+- Placeholder verification script: Main.strings 110/110 and Localizable.strings 45/45 with identical format-specifier sequences.
+- Outstanding: not git committed (awaiting user instruction); archiving (docs/Task/Archive/2026-10/) to be handled together with the first commit.
 
-## 经验总结
+## Lessons Learned
 
-- `xcodebuild -exportLocalizations` + 翻译 XLIFF + `-importLocalizations` 是零手写 pbxproj 的安全路径，导入自动建 variant group 并挂 Resources phase。
-- 系统标准菜单项（About/Hide/Quit/Services/Window/Edit/Help）在 strings 文件中必须 target=source，否则覆盖 AppKit 的规范本地化。
-- Swift `String(format:)` 中 `UInt64` 直接配 `%d`/`%X` 不会崩（ABI 64 位传参）但会截断，32 位语义值应显式 `UInt32()` 强转。
-- 菜单栏 7px 微型缩写标签（TEM/PWR）不宜翻译，会破坏布局。
+- `xcodebuild -exportLocalizations` + translating the XLIFF + `-importLocalizations` is a safe path with zero hand-written pbxproj edits; the import automatically creates the variant group and attaches it to the Resources phase.
+- Standard system menu items (About/Hide/Quit/Services/Window/Edit/Help) must be target=source in the strings file, otherwise they override AppKit's canonical localization.
+- In Swift `String(format:)`, pairing `UInt64` directly with `%d`/`%X` does not crash (the ABI passes 64-bit args) but truncates; 32-bit semantic values should be explicitly cast with `UInt32()`.
+- The 7px miniature abbreviated menu bar labels (TEM/PWR) should not be translated; translation breaks the layout.
 
-## 关键翻译术语表（约定）
+## Key Translation Glossary (Conventions)
 
-| 英文 | 中文 | 说明 |
+| English | Chinese | Notes |
 |---|---|---|
-| Fan Control | 风扇控制 | |
-| Speed Steps | 速度档位 | AMD 语境下指性能状态档位 |
-| SpeedShift | SpeedShift | 专有名词保留 |
-| P-State | P-State | 保留 |
-| Effective Frequency | 有效频率 | |
-| Frequency | 频率 | |
-| Temperature | 温度 | |
-| Power | 功耗 | 功率计语境 |
-| Demand | 占用率 | CPU 需求 |
-| Low Power State | 低功耗状态 | |
-| Advanced Options | 高级选项 | |
-| Apply / Revert | 应用 / 还原 | |
-| Import / Export | 导入 / 导出 | |
-| Take Off | 起飞 | 风扇全速档位的形象说法 |
-| SMC Fans | SMC 风扇 | SMC 保留 |
-| motherboard | 主板 | |
-| Not yet supported | 尚不支持 | |
-| Could not found driver... | 找不到驱动… | |
-| Launch in menu bar at login | 登录时在菜单栏启动 | |
-| Show metrics in menu bar | 在菜单栏显示指标 | |
-| Quit and Download | 退出并下载 | |
-| Close without saving | 不保存并关闭 | |
+| Fan Control | Fan Control | |
+| Speed Steps | Speed Steps | performance-state steps in the AMD context |
+| SpeedShift | SpeedShift | proper noun kept |
+| P-State | P-State | kept |
+| Effective Frequency | Effective Frequency | |
+| Frequency | Frequency | |
+| Temperature | Temperature | |
+| Power | Power | power-meter context |
+| Demand | Utilization | CPU demand |
+| Low Power State | Low Power State | |
+| Advanced Options | Advanced Options | |
+| Apply / Revert | Apply / Revert | |
+| Import / Export | Import / Export | |
+| Take Off | Take Off | figurative name for the full-speed fan setting |
+| SMC Fans | SMC Fans | SMC kept |
+| motherboard | Motherboard | |
+| Not yet supported | Not yet supported | |
+| Could not found driver... | Could not find driver… | |
+| Launch in menu bar at login | Launch in menu bar at login | |
+| Show metrics in menu bar | Show metrics in menu bar | |
+| Quit and Download | Quit and Download | |
+| Close without saving | Close without saving | |
 
-## 预期效果与验收标准
+## Expected Outcome and Acceptance Criteria
 
-- 构建通过，无新增 warning 报错。
-- 系统语言为简体中文时：窗口、菜单、按钮、alert 全部显示中文。
-- 系统语言为英文或其他语言时：显示与改动前一致的英文。
-- 格式化字符串（频率/温度/功耗）在中文下输出正常，占位符不丢失。
+- Build passes with no new warnings.
+- When the system language is Simplified Chinese: windows, menus, buttons, and alerts all display Chinese.
+- When the system language is English or any other language: displays English identical to before the change.
+- Formatted strings (frequency/temperature/power) output correctly in Chinese with no placeholders lost.
 
-## 风险与缓解
+## Risks and Mitigations
 
-- 风险：storyboard 后续改版后 `Main.strings` 不同步。缓解：采用 strings 文件方式而非 duplicate storyboard，键值为对象 ID，Xcode 改版时可重新生成 diff。
-- 风险：格式化占位符被翻译破坏。缓解：所有格式串在 `Localizable.strings` 中保留 `%d`/`%.2f`，翻译后人工核对。
-- 风险：pbxproj 手工编辑出错导致工程无法打开。缓解：编辑后立刻 `xcodebuild` 验证。
+- Risk: `Main.strings` drifting out of sync after later storyboard revisions. Mitigation: use the strings-file approach rather than a duplicated storyboard; keys are object IDs, so diffs can be regenerated when Xcode revises the storyboard.
+- Risk: format placeholders broken by translation. Mitigation: all format strings keep `%d`/`%.2f` in `Localizable.strings`, manually checked after translation.
+- Risk: hand-edited pbxproj errors making the project unopenable. Mitigation: verify with `xcodebuild` immediately after editing.
 
-## 实施顺序与依赖
+## Implementation Order and Dependencies
 
-1 → 2 → 3 可部分并行（2 与 3 无依赖），4 依赖全部，5 在 4 通过后进行。
+1 → 2 → 3 can be partially parallelized (2 and 3 have no dependency between them); 4 depends on all; 5 runs after 4 passes.

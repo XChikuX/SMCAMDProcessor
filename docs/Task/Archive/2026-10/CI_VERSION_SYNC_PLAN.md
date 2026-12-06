@@ -1,91 +1,91 @@
-# CI_VERSION_SYNC — CI 改用打包脚本 + 版本号单一来源
+# CI_VERSION_SYNC — CI Switches to the Packaging Script + Single Source of Truth for Versions
 
 **Status**: ✅ Completed (completion time: 2026-10-28)
-**创建时间**: 2026-10-28
-**创建者**: 果农 + Claude Code
-**归档位置**: `docs/Task/Archive/2026-10/CI_VERSION_SYNC_PLAN.md`
+**Created**: 2026-10-28
+**Created by**: Guonong + Claude Code
+**Archive location**: `docs/Task/Archive/2026-10/CI_VERSION_SYNC_PLAN.md`
 
-## 一、目标与背景
+## 1. Goal and Background
 
-承接 `BUILD_SCRIPT`（`Scripts/build.sh` 已落地并验证通过），本次做两件事：
+Building on `BUILD_SCRIPT` (`Scripts/build.sh` implemented and verified), this task does two things:
 
-1. **CI 改为调用统一脚本**：`.github/workflows/main.yml` 里手写的 4 条 `xcodebuild` + `zip` 步骤改为调用 `Scripts/build.sh`，消除「本地脚本与 CI 两套打包逻辑」的分叉，并顺带去掉无效的 `-arch ACID32`、修掉压缩包四层冗余路径、让 Release 页面自动挂载资产。
-2. **版本号单一来源**：消除当前 4 个组件版本号各写各的、且部分硬编码在源码里的问题。
+1. **CI switches to the unified script**: the 4 hand-written `xcodebuild` + `zip` steps in `.github/workflows/main.yml` are replaced by a call to `Scripts/build.sh`, eliminating the fork of "local script vs. CI as two separate packaging codepaths", and incidentally removing the invalid `-arch ACID32`, fixing the four-level redundant path inside the archive, and making the Release page attach assets automatically.
+2. **Single source of truth for versions**: eliminate the current situation where the 4 components' version numbers are each maintained separately and some are hardcoded in source.
 
-### 现状版本号事实
+### Current Version Number Facts
 
-| 位置 | 变更前 | 问题 |
+| Location | Before change | Problem |
 |---|---|---|
-| pbxproj `AMDRyzenCPUPowerManagement` target | `CURRENT_PROJECT_VERSION = MARKETING_VERSION = 0.7.5` | 与 App 内硬编码重复 |
-| pbxproj `SMCAMDProcessor` target | `CURRENT_PROJECT_VERSION = 1.0.0d1`、`MARKETING_VERSION = 1.0.1`、`MODULE_VERSION = 1.0.0d1` | 三个值互不一致 |
-| `SMCAMDProcessor/Info.plist` | `CFBundleVersion = 1`（硬编码） | 与 target 设置脱钩 |
-| pbxproj `AMD Power Gadget` target | `MARKETING_VERSION = 1.7.2`、`CURRENT_PROJECT_VERSION = 10` | 保持不变（marketing 号 + build 号，符合惯例） |
-| pbxproj `APGLaunchHelper` target | `1` / `1.0` | 一致，不动 |
-| `AMD Power Gadget/ProcessorModel.swift` | `latestKnownVersion = "0.7.5"` 硬编码 | 每次 kext 升版都要改源码 |
+| pbxproj `AMDRyzenCPUPowerManagement` target | `CURRENT_PROJECT_VERSION = MARKETING_VERSION = 0.7.5` | duplicated with the hardcoded value inside the app |
+| pbxproj `SMCAMDProcessor` target | `CURRENT_PROJECT_VERSION = 1.0.0d1`, `MARKETING_VERSION = 1.0.1`, `MODULE_VERSION = 1.0.0d1` | the three values disagree with each other |
+| `SMCAMDProcessor/Info.plist` | `CFBundleVersion = 1` (hardcoded) | decoupled from the target settings |
+| pbxproj `AMD Power Gadget` target | `MARKETING_VERSION = 1.7.2`, `CURRENT_PROJECT_VERSION = 10` | kept unchanged (marketing number + build number, per convention) |
+| pbxproj `APGLaunchHelper` target | `1` / `1.0` | consistent, left as-is |
+| `AMD Power Gadget/ProcessorModel.swift` | `latestKnownVersion = "0.7.5"` hardcoded | the source must be edited on every kext version bump |
 
-> `0.7.5` 这个数字必须**同时**出现在 kext 的 `CFBundleVersion` / `CFBundleShortVersionString` / `MODULE_VERSION`（App 通过 user client 读到的就是 `MODULE_VERSION`），任一漂移都会让 App 的版本比较行为异常。
+> The number `0.7.5` must appear **simultaneously** in the kext's `CFBundleVersion` / `CFBundleShortVersionString` / `MODULE_VERSION` (what the app reads through the user client is `MODULE_VERSION`); any drift breaks the app's version comparison behavior.
 
-## 二、实际改动
+## 2. Actual Changes
 
 ### 1. `.github/workflows/main.yml`
 
-- 删除 `PROJECT_TYPE` / `ACID32` / `JOB_TYPE` 环境变量与 ocbuild / Lilu bootstrap / VirtualSMC clone 手工步骤（`Scripts/build.sh` 已内建这三项依赖准备：MacKernelSDK 子模块、Lilu.kext 预编译包、VirtualSMC 克隆）
-- 构建步骤改为 `./Scripts/build.sh --clean`
-- artifact 上传路径改为 `build/Release.zip`
-- 新增 `release: published` 时用 `gh release upload --clobber` 把 `build/Release.zip` 挂到 Release 页面（`permissions: contents: write` + 步骤级 `GH_TOKEN`）
+- Removed the `PROJECT_TYPE` / `ACID32` / `JOB_TYPE` environment variables and the manual ocbuild / Lilu bootstrap / VirtualSMC clone steps (`Scripts/build.sh` already covers these three dependency preparations: the MacKernelSDK submodule, the prebuilt Lilu.kext package, and the VirtualSMC clone)
+- The build step changed to `./Scripts/build.sh --clean`
+- The artifact upload path changed to `build/Release.zip`
+- Added: on `release: published`, `gh release upload --clobber` attaches `build/Release.zip` to the Release page (`permissions: contents: write` + step-level `GH_TOKEN`)
 
-### 2. 版本号单一来源
+### 2. Single Source of Truth for Versions
 
-- pbxproj **项目级**（`B57D27FC` Debug / `B57D27FD` Release）新增 `AMDRYZEN_KEXT_VERSION = 0.7.5`，作为唯一来源
-- `AMDRyzenCPUPowerManagement` target：`CURRENT_PROJECT_VERSION` / `MARKETING_VERSION` 改为 `"$(AMDRYZEN_KEXT_VERSION)"`；`MODULE_VERSION` 保持 `"$(CURRENT_PROJECT_VERSION)"`
-- `SMCAMDProcessor` target：`CURRENT_PROJECT_VERSION = MARKETING_VERSION = 1.0.1`，`MODULE_VERSION = "$(CURRENT_PROJECT_VERSION)"`
-- `SMCAMDProcessor/Info.plist`：`CFBundleVersion` 由硬编码 `1` 改为 `$(CURRENT_PROJECT_VERSION)`
-- `AMD Power Gadget/Info.plist`：新增 `LatestKnownAMDRyzenCPUPowerManagementVersion = $(AMDRYZEN_KEXT_VERSION)`
-- `AMD Power Gadget/ProcessorModel.swift`：`latestKnownVersion` 改为闭包读取 Info.plist，缺失或为空时回退硬编码 `"0.7.5"`
+- Added `AMDRYZEN_KEXT_VERSION = 0.7.5` at **project level** in the pbxproj (`B57D27FC` Debug / `B57D27FD` Release) as the single source
+- `AMDRyzenCPUPowerManagement` target: `CURRENT_PROJECT_VERSION` / `MARKETING_VERSION` changed to `"$(AMDRYZEN_KEXT_VERSION)"`; `MODULE_VERSION` stays `"$(CURRENT_PROJECT_VERSION)"`
+- `SMCAMDProcessor` target: `CURRENT_PROJECT_VERSION = MARKETING_VERSION = 1.0.1`, `MODULE_VERSION = "$(CURRENT_PROJECT_VERSION)"`
+- `SMCAMDProcessor/Info.plist`: `CFBundleVersion` changed from the hardcoded `1` to `$(CURRENT_PROJECT_VERSION)`
+- `AMD Power Gadget/Info.plist`: added `LatestKnownAMDRyzenCPUPowerManagementVersion = $(AMDRYZEN_KEXT_VERSION)`
+- `AMD Power Gadget/ProcessorModel.swift`: `latestKnownVersion` changed to read Info.plist in a closure, falling back to the hardcoded `"0.7.5"` when missing or empty
 
-### 3. 未纳入范围
+### 3. Out of Scope
 
-- 不改 `AMD Power Gadget` 自身的 1.7.2 / 10、不改 `APGLaunchHelper` 的 1.0
-- 不改 kext 行为逻辑、不改签名策略
+- Not changing `AMD Power Gadget`'s own 1.7.2 / 10, nor `APGLaunchHelper`'s 1.0
+- No changes to kext behavior logic or the signing policy
 
-## 三、验收结果
+## 3. Acceptance Results
 
-| 验收项 | 判定 | 结果 |
+| Acceptance item | Criterion | Result |
 |---|---|---|
-| 工程文件可解析 | `xcodebuild -list` | ✅ 4 个 scheme 正常列出 |
-| 构建设置正确展开 | `xcodebuild -showBuildSettings` | ✅ AMDRyzen: `AMDRYZEN_KEXT_VERSION/CURRENT_PROJECT_VERSION/MARKETING_VERSION/MODULE_VERSION = 0.7.5`；SMCAMDProcessor: 三个版本号均为 `1.0.1` |
-| `./Scripts/build.sh` 成功 | 返回码 0 | ✅ |
-| `AMDRyzenCPUPowerManagement.kext` | `CFBundleVersion = CFBundleShortVersionString = 0.7.5` | ✅ 实读产物 Info.plist |
-| kext 上报给 App 的版本 | 二进制内 `MODULE_VERSION` 字符串 | ✅ `strings` 命中 `0.7.5` |
-| `SMCAMDProcessor.kext` | `CFBundleVersion = CFBundleShortVersionString = 1.0.1` | ✅ 不再是硬编码 `1` |
-| `AMD Power Gadget.app` | Info.plist 含 `LatestKnownAMDRyzenCPUPowerManagementVersion` | ✅ 实读为 `0.7.5` |
-| App 版本比较逻辑 | 兜底路径 | ✅ Info.plist 缺失/为空时回退 `"0.7.5"` |
-| workflow YAML 有效 | YAML 解析 | ✅ 4 个步骤名称正确 |
-| 打包产物结构不变 | zip 根目录 | ✅ 仍为 3 个产物 |
+| Project file parses | `xcodebuild -list` | ✅ 4 schemes listed normally |
+| Build settings expand correctly | `xcodebuild -showBuildSettings` | ✅ AMDRyzen: `AMDRYZEN_KEXT_VERSION/CURRENT_PROJECT_VERSION/MARKETING_VERSION/MODULE_VERSION = 0.7.5`; SMCAMDProcessor: all three version numbers are `1.0.1` |
+| `./Scripts/build.sh` succeeds | exit code 0 | ✅ |
+| `AMDRyzenCPUPowerManagement.kext` | `CFBundleVersion = CFBundleShortVersionString = 0.7.5` | ✅ verified by reading the built Info.plist |
+| Version reported by the kext to the app | `MODULE_VERSION` string in the binary | ✅ `strings` hit `0.7.5` |
+| `SMCAMDProcessor.kext` | `CFBundleVersion = CFBundleShortVersionString = 1.0.1` | ✅ no longer the hardcoded `1` |
+| `AMD Power Gadget.app` | Info.plist contains `LatestKnownAMDRyzenCPUPowerManagementVersion` | ✅ reads `0.7.5` |
+| App version comparison logic | fallback path | ✅ falls back to `"0.7.5"` when Info.plist is missing/empty |
+| workflow YAML valid | YAML parse | ✅ 4 step names correct |
+| Packaging artifact structure unchanged | zip root | ✅ still the 3 artifacts |
 
-### 实施中的两个技术要点
+### Two Technical Notes from Implementation
 
-1. **pbxproj 的 `$(...)` 必须加引号**：直接写 `CURRENT_PROJECT_VERSION = $(AMDRYZEN_KEXT_VERSION);` 会让旧式 plist 解析器报 `missing semicolon in dictionary`，工程直接打不开；改为 `"$(AMDRYZEN_KEXT_VERSION)"` 后正常（Xcode 自身写 `MODULE_VERSION = "$(CURRENT_PROJECT_VERSION)";` 也是这个原因）。
-2. **Info.plist 注入会真实展开**：产物 `AMD Power Gadget.app/Contents/Info.plist` 中该 key 实读为 `0.7.5`，说明构建期变量展开生效。
+1. **`$(...)` in pbxproj must be quoted**: writing `CURRENT_PROJECT_VERSION = $(AMDRYZEN_KEXT_VERSION);` directly makes the old-style plist parser report `missing semicolon in dictionary` and the project won't open at all; after changing to `"$(AMDRYZEN_KEXT_VERSION)"` it works (the same reason Xcode itself writes `MODULE_VERSION = "$(CURRENT_PROJECT_VERSION)";`).
+2. **The Info.plist injection really expands**: that key reads `0.7.5` in the built `AMD Power Gadget.app/Contents/Info.plist`, confirming build-time variable expansion takes effect.
 
-## 四、风险与缓解
+## 4. Risks and Mitigations
 
-| 风险 | 缓解 |
+| Risk | Mitigation |
 |---|---|
-| 改 pbxproj 手误导致工程打不开 | 改完立即 `xcodebuild -list` + 完整重建验证 |
-| Info.plist 变量未展开 | 产物 Info.plist 用 PlistBuddy 实读校验 |
-| App 读不到新 key 导致版本判断失效 | Swift 侧保留硬编码兜底，且空串也回退 |
-| CI 行为变更（去掉 bootstrap） | 脚本已覆盖全部三项依赖准备，本地已实跑同一路径验证 |
-| `gh release upload` 需要令牌权限 | `permissions: contents: write` + 步骤级 `GH_TOKEN` |
-| Lilu 版本号查询受 GitHub API 限流 | 已有 `Lilu.kext` 时完全跳过该步骤；失败时明确报错 |
+| A pbxproj editing slip makes the project unopenable | Verify with `xcodebuild -list` + a full rebuild immediately after each change |
+| Info.plist variables not expanded | Verify the built Info.plist by reading it with PlistBuddy |
+| The app can't read the new key, breaking version checks | The Swift side keeps the hardcoded fallback, and empty strings fall back too |
+| CI behavior change (bootstrap removed) | The script covers all three dependency preparations; the same path was verified locally in a live run |
+| `gh release upload` needs a token | `permissions: contents: write` + step-level `GH_TOKEN` |
+| Lilu version lookup hit by GitHub API rate limits | The step is skipped entirely when `Lilu.kext` already exists; failures raise a clear error |
 
-## 五、外部评审
+## 5. External Review
 
-沿用上一任务结论：外部评审 MCP（coding-bridge）返回 429 配额超限，codex 未挂载 → 本次同样以**本地实跑验证 + 逐项核对**替代，并在此明示未经外部评审。
+Carrying over the previous task's conclusion: the external review MCP (coding-bridge) returned 429 quota exceeded and codex was not mounted → this task likewise used **local live-run verification + item-by-item checking** instead, and it is stated here explicitly that no external review took place.
 
-## 六、状态
+## 6. Status
 
-- 需求/方案：✅
-- 实施：✅
-- 验证：✅
-- 归档：✅
+- Requirements/plan: ✅
+- Implementation: ✅
+- Verification: ✅
+- Archive: ✅

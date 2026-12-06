@@ -1,97 +1,97 @@
-**状态**: ✅ 已完成 (完成时间: 2026-10-23)
-> 对应 fullauto 状态:.omc/fullauto/amdpowermgmt-review-fix/(state.json 已按规范清理;spec/validation/open-questions 保留审计)
+**Status**: ✅ Completed (completion time: 2026-10-23)
+> Corresponding fullauto state: .omc/fullauto/amdpowermgmt-review-fix/ (state.json cleaned per the spec; spec/validation/open-questions kept for audit)
 
-# AMDRyzenCPUPM REVIEW_FIX — 审核发现问题修复
+# AMDRyzenCPUPM REVIEW_FIX — Review-Issue Fixes
 
-## 任务目标
+## Task Goal
 
-修复 `AMDRyzenCPUPowerManagement/` 未提交更改(3 文件,+194/-40,0.7.5 睡眠/唤醒路径加固)在第一轮 4 路并发子代理审核中发现的全部问题,并进行循环复审直至无 MAJOR/BLOCKER。
+Fix all issues found in the first round of 4-way concurrent subagent review of the uncommitted changes in `AMDRyzenCPUPowerManagement/` (3 files, +194/-40, 0.7.5 sleep/wake path hardening), and iterate reviews until no MAJOR/BLOCKER remain.
 
-## 问题分析
+## Issue Analysis
 
-第一轮审核发现 2 个 MAJOR、10 个 MINOR/NIT(详见 `.omc/fullauto/amdpowermgmt-review-fix/spec.md`)。核心两类:
+The first review round found 2 MAJOR and 10 MINOR/NIT issues (details in `.omc/fullauto/amdpowermgmt-review-fix/spec.md`). Two core categories:
 
-1. **缓存信任链断裂**:`PStateDef_perCore` 等数组未初始化,新睡眠路径信任缓存而非直接读 MSR,垃圾数据可经弱校验写回硬件 MSR。
-2. **同型隐患残留**:`writePstate` 在 rendezvous 屏障内读 MSR(cpu_lock + 关中断 IOLog),与本 diff 在 `restoreWakeState` 消除的死锁形态相同。
+1. **Broken cache trust chain**: arrays such as `PStateDef_perCore` were uninitialized; the new sleep path trusted the cache instead of reading MSRs directly, so garbage data could be written back to the hardware MSRs through weak validation.
+2. **Residual same-type hazards**: `writePstate` reads MSRs inside the rendezvous barrier (cpu_lock + IOLog with interrupts disabled), the same deadlock shape this diff eliminated in `restoreWakeState`.
 
-## 子任务列表
+## Subtask List
 
-1. ✅ hpp 三个数组零初始化(PStateDef_perCore / PStateDefClock_perCore / hwcrInitPending)
-2. ✅ writePstate 表刷新移出 rendezvous;dumpPstate 返回 bool;pstateDumpPending 重试
-3. ✅ HWCR 初始化/重试块检查 write_msr 结果
-4. ✅ setCPBState 确认写成功后再缓存;start() 检查返回值
-5. ✅ restoreWakeState 全零快照时跳过 PStateCtl 写
-6. ✅ freqCountersSeeded 消除虚假首个采样
-7. ✅ xcodebuild 编译验证(修复后 ×2、round 2 意见修复后 ×1,均 BUILD SUCCEEDED)
-8. ✅ 循环审核 round 2(3 路并发子代理:初始化与重试 / CPB 与 writePstate / restoreWakeState 与整体 —— 全部 APPROVED,2 MINOR 意见)
-9. ✅ round 2 意见修复(有界重试 pstateDumpRetryLeft + start() 语义注释)并复审 round 3(增量验证 APPROVED,2 NIT 已修)
-10. ✅ 复编译 BUILD SUCCEEDED
+1. ✅ Zero-initialize the three hpp arrays (PStateDef_perCore / PStateDefClock_perCore / hwcrInitPending)
+2. ✅ Move the writePstate table refresh out of the rendezvous; dumpPstate returns bool; pstateDumpPending retry
+3. ✅ Check the write_msr result in the HWCR init/retry block
+4. ✅ setCPBState caches only after confirming the write succeeded; start() checks the return value
+5. ✅ restoreWakeState skips the PStateCtl write for all-zero snapshots
+6. ✅ freqCountersSeeded eliminates the spurious first sample
+7. ✅ xcodebuild build verification (×2 after fixes, ×1 after round 2 feedback fixes; all BUILD SUCCEEDED)
+8. ✅ Iterative review round 2 (3 concurrent subagents: initialization and retry / CPB and writePstate / restoreWakeState and overall — all APPROVED, 2 MINOR observations)
+9. ✅ Fix round 2 feedback (bounded retry pstateDumpRetryLeft + start() semantics comment) and re-review in round 3 (incremental verification APPROVED, 2 NITs fixed)
+10. ✅ Rebuild: BUILD SUCCEEDED
 
-## 每个子任务的改动内容
+## Changes per Subtask
 
-见 spec.md 的修复设计表;实现过程中逐条更新本文件勾选状态。
+See the fix design table in spec.md; checkbox states in this file were updated item by item during implementation.
 
-## 预期效果和验收标准
+## Expected Outcome and Acceptance Criteria
 
-- xcodebuild 编译 AMDRyzenCPUPowerManagement 通过
-- 循环审核 round ≥2 无 MAJOR/BLOCKER
-- 无新用户态 ABI 变化(selector 编号 / SleepState 布局 / 结构体大小)
+- xcodebuild builds AMDRyzenCPUPowerManagement successfully
+- Iterative review round ≥2 with no MAJOR/BLOCKER
+- No new user-space ABI changes (selector numbers / SleepState layout / struct sizes)
 
-## 风险评估和缓解措施
+## Risk Assessment and Mitigations
 
-- 修改均在失败路径/缓存一致性上,不改变成功路径行为
-- 不在 PM 路径引入任何新锁(2026-08-26 事故教训)
-- 每次文件修改后由独立子代理复审(单文件粒度),同一文件连续 REJECTED 计数,超限写 qa-blocker.md
+- Changes are confined to failure paths/cache consistency; success-path behavior is unchanged
+- No new locks introduced on the PM path (lesson from the 2026-08-26 incident)
+- After every file modification an independent subagent re-reviews it (single-file granularity); consecutive REJECTED counts for the same file are tracked and written to qa-blocker.md once exceeded
 
-## 实施顺序和依赖关系
+## Implementation Order and Dependencies
 
-子任务 1→6 互相独立,可并行;7 依赖 1-6;8 依赖 7;9 依赖 8。
+Subtasks 1→6 are mutually independent and can run in parallel; 7 depends on 1-6; 8 depends on 7; 9 depends on 8.
 
-## 阶段 0 输出(spec)
+## Phase 0 Output (spec)
 
-- 路径:.omc/fullauto/amdpowermgmt-review-fix/spec.md
-- 包含:## Assumptions Made / ## Decisions Made
+- Path: .omc/fullauto/amdpowermgmt-review-fix/spec.md
+- Contains: ## Assumptions Made / ## Decisions Made
 
-## 外部审核意见
+## External Review Feedback
 
-### 机制说明
-coding-bridge MCP 本会话不可用:日志查明启动失败原因为 `spawn uvx ENOENT`(uvx 位于 `~/.local/bin` 但不在桌面 app 的 PATH)。按 AGENTS.md 运行时可用性门禁,该步骤判为"不适用而非失败",三轮审核均以并发子代理(只读 explore,按 diff 切片/修复域划分,控制单次任务大小)执行,未伪造 runReview 调用。
+### Mechanism Notes
+The coding-bridge MCP was unavailable in this session: logs traced the startup failure to `spawn uvx ENOENT` (uvx lives in `~/.local/bin`, which is not in the desktop app's PATH). Per the AGENTS.md runtime availability gate, this step was judged "not applicable rather than failed"; all three review rounds were executed with concurrent subagents (read-only explore, partitioned by diff slice/fix domain to keep each task small), with no fabricated runReview calls.
 
-**事后修复**:已将领 `~/.kimi-code/mcp.json` 中 coding-bridge 的 command 改为绝对路径 `/Users/hoping/.local/bin/uvx`(备份 `mcp.json.bak.20261023-uvxpath`),并以同命令预热 uvx 缓存成功(退出码 0)。`/reload` 或 `/new` 后 `mcp__coding-bridge__*` 工具可用。
+**Post-hoc fix**: the coding-bridge command in `~/.kimi-code/mcp.json` was changed to the absolute path `/Users/hoping/.local/bin/uvx` (backup `mcp.json.bak.20261023-uvxpath`), and the uvx cache was prewarmed successfully with the same command (exit code 0). The `mcp__coding-bridge__*` tools become available after `/reload` or `/new`.
 
-**终审实跑(2026-10-23 下午)**:经 stdio 直连同一服务端真实调用 7 次,未获可用结论 —— 千帆 glm-5.3 端点对 ≥5KB 请求持续 300s 挂死(重试 3 次 ×4 轮);sensenova glm-5.2 可用但为 thinking 模型,16k/49k 输出预算均被思考链耗尽,随后触发 tpm 配额 429。按失败兜底第 3 档记录:外部审核 MCP 终审未参与,主流程不挂,终审依据为子代理 Round 1/2/3(全部 APPROVED,无 MAJOR/BLOCKER)+ xcodebuild ×3 绿灯。完整证据与后续重跑入口见 `.omc/fullauto/amdpowermgmt-review-fix/mcp-final/VERDICT.md`。
+**Final review live run (2026-10-23 afternoon)**: 7 real calls to the same server over a direct stdio connection produced no usable verdict — the Qianfan glm-5.3 endpoint hung for 300s on requests ≥5KB (3 retries × 4 rounds); sensenova glm-5.2 was reachable but is a thinking model whose 16k/49k output budgets were both exhausted by the thinking chain, then hit the tpm quota 429. Recorded under fallback tier 3 of the failure policy: the external review MCP final review did not participate, the main flow did not block, and the final verdict rests on subagent Rounds 1/2/3 (all APPROVED, no MAJOR/BLOCKER) + 3 green xcodebuild runs. Full evidence and the entry point for re-running later are in `.omc/fullauto/amdpowermgmt-review-fix/mcp-final/VERDICT.md`.
 
-### 轮次结论
-- Round 1(4 路):0 BLOCKER / 2 MAJOR / 10 MINOR-NIT → 全部修复(修复设计见 spec.md)
-- Round 2(3 路):APPROVED ×3(hpp / cpp / UserClient);意见 = 无界重试暴露窗口 + start() 缓存语义 → 已修复(有界预算 20 tick + 注释)
-- Round 3(1 路,增量):APPROVED;2 NIT(耗尽日志、显式 allowLog) → 已修复
+### Round Verdicts
+- Round 1 (4-way): 0 BLOCKER / 2 MAJOR / 10 MINOR-NIT → all fixed (fix design in spec.md)
+- Round 2 (3-way): APPROVED ×3 (hpp / cpp / UserClient); feedback = unbounded retry exposure window + start() cache semantics → fixed (bounded budget of 20 ticks + comment)
+- Round 3 (1-way, incremental): APPROVED; 2 NITs (exhaustion logging, explicit allowLog) → fixed
 
-## 验收结果
+## Acceptance Results
 
-- xcodebuild Release ×3 全部 BUILD SUCCEEDED(仅既有 warning)
-- Round 2/3 均 APPROVED,无 MAJOR/BLOCKER 残留
-- 用户态 ABI 无变化(selector/SleepState/结构体布局);selector 12 新增 kIOReturnError 上报经 ProcessorModel.swift 验证可优雅处理
-- 遗留风险台账见 `.omc/fullauto/amdpowermgmt-review-fix/validation.md`
+- xcodebuild Release ×3 all BUILD SUCCEEDED (only pre-existing warnings)
+- Rounds 2/3 both APPROVED, no MAJOR/BLOCKER remaining
+- No user-space ABI changes (selector/SleepState/struct layout); the new kIOReturnError reporting on selector 12 was verified to be handled gracefully by ProcessorModel.swift
+- Residual-risk ledger in `.omc/fullauto/amdpowermgmt-review-fix/validation.md`
 
-## 经验教训
+## Lessons Learned
 
-- 审核循环中"修全部问题"应区分:代码缺陷必修;语义误解用注释澄清(D3);既有良性风险登记台账不扩大改动面(D4)。
-- MCP 工具缺席时先查会话日志定位启动失败原因,常能以最小配置修复(本次:绝对路径),而非整轮降级。
+- When "fix all issues" runs in a review loop, distinguish: code defects must be fixed; semantic misunderstandings are clarified with comments (D3); pre-existing benign risks go into the ledger without expanding the change surface (D4).
+- When an MCP tool is missing, check the session logs first to locate the startup failure cause; it can often be fixed with a minimal config change (here: absolute path) instead of degrading the whole round.
 
 ## Runtime Decisions
 
 ### File: AMDRyzenCPUPowerManagement/AMDRyzenCPUPowerManagement.hpp
-- fix-1: 三个成员数组 `{}` 零初始化 + 新增 pstateDumpPending / freqCountersSeeded 成员 + dumpPstate 签名 void→bool (Phase 2, 2026-10-23, provider=子代理替代,coding-bridge 未配置)
-  - Review verdict: 待 round 2 复审
-  - 下次执行: must Read this section before modifying hpp
+- fix-1: Zero-initialize the three member arrays with `{}` + add pstateDumpPending / freqCountersSeeded members + change the dumpPstate signature void→bool (Phase 2, 2026-10-23, provider=subagent substitute, coding-bridge not configured)
+  - Review verdict: pending round 2 re-review
+  - Next run: must Read this section before modifying hpp
 
 ### File: AMDRyzenCPUPowerManagement/AMDRyzenCPUPowerManagement.cpp
-- fix-2: initWorkLoop 首轮 HWCR 写结果检查、master dump 赋 pstateDumpPending、APERF 种子置 freqCountersSeeded (Phase 2, 2026-10-23)
-- fix-3: 重试 tick 写结果检查 + master 重跑 dumpPstate (Phase 2, 2026-10-23)
-- fix-4: start() 检查 setCPBState 返回值 (Phase 2, 2026-10-23)
-- fix-5: setCPBState Args 结构收集 rendezvous 写结果,失败返回 false 且不动缓存 (Phase 2, 2026-10-23)
-- fix-6: writePstate 表刷新移出屏障至调用线程 (Phase 2, 2026-10-23)
-- fix-7: restoreWakeState 屏障前预算 anyPstate,全零跳过 PStateCtl 写 (Phase 2, 2026-10-23)
-- fix-8: calculateEffectiveFrequency 首次成功读只播种不采样 (Phase 2, 2026-10-23)
-  - Review verdict: 待 round 2 复审
-  - 下次执行: must Read this section before modifying cpp
+- fix-2: initWorkLoop first-pass HWCR write result check, master dump sets pstateDumpPending, APERF seed sets freqCountersSeeded (Phase 2, 2026-10-23)
+- fix-3: Retry-tick write result check + master re-runs dumpPstate (Phase 2, 2026-10-23)
+- fix-4: start() checks the setCPBState return value (Phase 2, 2026-10-23)
+- fix-5: setCPBState Args struct collects rendezvous write results; on failure returns false and leaves the cache untouched (Phase 2, 2026-10-23)
+- fix-6: writePstate moves the table refresh out of the barrier to the calling thread (Phase 2, 2026-10-23)
+- fix-7: restoreWakeState computes anyPstate before the barrier; skips the PStateCtl write when all-zero (Phase 2, 2026-10-23)
+- fix-8: calculateEffectiveFrequency seeds without sampling on the first successful read (Phase 2, 2026-10-23)
+  - Review verdict: pending round 2 re-review
+  - Next run: must Read this section before modifying cpp

@@ -4,38 +4,38 @@ SMCAMDProcessor
 ![Github release](https://img.shields.io/github/repo-size/htmambo/SMCAMDProcessor.svg?color=blue)
 [![Continuous Delivery](https://github.com/htmambo/SMCAMDProcessor/actions/workflows/main.yml/badge.svg)](https://github.com/htmambo/SMCAMDProcessor/actions/workflows/main.yml)
 
-原版[README.md](https://github.com/htmambo/SMCAMDProcessor/blob/master/README_EN.md)  
+Original [README.md](https://github.com/htmambo/SMCAMDProcessor/blob/master/README_EN.md)  
 
-# 说明
-这是我基于[trulyspinach/SMCAMDProcessor](https://github.com/trulyspinach/SMCAMDProcessor)的一些修改，所有代码均来自于网络搬运，目前实现了：  
+# About
+This is my fork of [trulyspinach/SMCAMDProcessor](https://github.com/trulyspinach/SMCAMDProcessor) with some modifications. All code was ported from the community. Currently implemented:  
 
-1. 修复0.7.x后在`iStat Menus`中显示CPU温度；  
-2. 添加CPU功耗、GPU温度的SMCKey输出；  
-3. AMDRyzenCPUPowerManagement.kext中支持设置开机时的CPB状态以及频率定义；
-4. 睡眠唤醒后恢复睡睡眠前的CPB状态及频率设置。 
+1. Fixed CPU temperature display in `iStat Menus` on 0.7.x and later;  
+2. Added SMC key output for CPU power and GPU temperature;  
+3. AMDRyzenCPUPowerManagement.kext now supports setting the boot-time CPB state and frequency definition;  
+4. Restores the pre-sleep CPB state and frequency settings after waking from sleep.  
 
-## AMDRyzenCPUPowerManagement.kext 新加的属性：
+## New properties in AMDRyzenCPUPowerManagement.kext:
 
-属性|默认|备注
+Property|Default|Notes
 ---|---|---
-CPBStatus|0|CPB状态（0：关闭，1：启用）
-SpeedID|1|频率表中的ID值，具体代表的频率请自行打开`AMD Power Gadget.app`后在选项的`Speed`->`Advanced Options`中查询
+CPBStatus|0|CPB state (0: disabled, 1: enabled)
+SpeedID|1|ID value in the frequency table. To find the corresponding frequency, open `AMD Power Gadget.app` and look under the menu's `Speed` -> `Advanced Options`
 
-## 本地构建
+## Building locally
 
 ```bash
 ./Scripts/build.sh
 ```
 
-脚本会自动准备依赖（`MacKernelSDK` 子模块、`Lilu.kext`、`VirtualSMC`）、构建全部 4 个 target，
-并输出 `build/Release.zip`（解压后根目录为 `AMDRyzenCPUPowerManagement.kext`、
-`SMCAMDProcessor.kext`、`AMD Power Gadget.app`）与产物版本摘要。
+The script automatically prepares the dependencies (`MacKernelSDK` submodule, `Lilu.kext`, `VirtualSMC`), builds all 4 targets,
+and outputs `build/Release.zip` (after extraction, its root contains `AMDRyzenCPUPowerManagement.kext`,
+`SMCAMDProcessor.kext`, and `AMD Power Gadget.app`) along with a version summary of the built artifacts.
 
-常用参数：`--clean`（全量重建）、`--configuration Debug`、`--skip-deps`、`--no-zip`、`--help`。
+Common options: `--clean` (full rebuild), `--configuration Debug`, `--skip-deps`, `--no-zip`, `--help`.
 
-> kext 版本号由工程文件中的 `AMDRYZEN_KEXT_VERSION` 统一维护，升版时改这一处即可。
+> The kext version number is maintained centrally via `AMDRYZEN_KEXT_VERSION` in the project file; change it in that single place when bumping the version.
 
-# 截图
+# Screenshots
 
 ![istatmenus](imgs/istatmenus.png)
 
@@ -44,9 +44,9 @@ SpeedID|1|频率表中的ID值，具体代表的频率请自行打开`AMD Power 
 ![sensei_sensors](imgs/sensei_sensors.png)
 
 
-## 注意事项
-* 我对macOS内核开发`一窍不通`，针对这个软件项目的修改也仅仅只是因为`喜欢折腾`而已。
+## Notes
+* I know `nothing` about macOS kernel development; my modifications to this software project are purely because I `enjoy tinkering`.
 
-* 本人不承担您因为使用此软件所造成的一切损失！
+* I accept no liability for any loss or damage caused by your use of this software!
 
 [![stats](https://github-readme-stats.vercel.app/api?username=htmambo&theme=radical)](https://github.com/anuraghazra/github-readme-stats)

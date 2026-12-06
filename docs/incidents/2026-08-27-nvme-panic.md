@@ -1,18 +1,18 @@
-# 2026-08-27 NVMe Panic 事件档案
+# 2026-08-27 NVMe Panic Incident Record
 
-> 关联事件：`2026-08-26-kernel-panic.md`（spinlock 死锁，AMDRyzenCPUPowerManagement）。
-> 本次是**不同的根因**，但诱因环境相同（睡眠风暴 + Standby 切换）。
+> Related incident: `2026-08-26-kernel-panic.md` (spinlock deadlock, AMDRyzenCPUPowerManagement).
+> This one has a **different root cause**, but the same triggering environment (sleep storm + Standby transitions).
 
-## 结论摘要
+## Summary
 
-- **Panic 发生时间 ≈ 2026-08-27 06:27**（在 06:27:05 一次 "DarkWake from **Standby**"
-  期间/紧随后；pmset 日志在此后中断。panic 头里的 uptime 70314s 是 mach_absolute
-  时间、不含睡眠时长，不能按墙钟直接换算）。
-- 机器 panic 后停在现场未自动重启，约 **09:00** 才重新引导（`last` 无 shutdown 记录）。
-- 当时 kext 已换装 **0.7.4**（`kmutil` 确认 UUID 47D7304E-… 与修复构建一致），
-  **08-26 的 spinlock 死锁没有复发** —— 本次调用栈里完全没有 AMDRyzenCPUPowerManagement。
+- **Panic occurred at ≈ 2026-08-27 06:27** (during/immediately after a "DarkWake from **Standby**"
+  at 06:27:05; the pmset log breaks off after that. The uptime 70314s in the panic header is mach_absolute
+  time and excludes sleep duration, so it cannot be converted directly to wall-clock time).
+- After the panic the machine stayed on the panic screen without auto-rebooting, and only rebooted at about **09:00** (no shutdown record in `last`).
+- The kext had already been swapped to **0.7.4** (`kmutil` confirmed UUID 47D7304E-… matches the fix build);
+  **the 08-26 spinlock deadlock did not recur** — AMDRyzenCPUPowerManagement is completely absent from this call stack.
 
-## Panic 内容
+## Panic Content
 
 ```
 panic(cpu 0): nvme: "3rd party NVMe controller. Command timeout. Write.
@@ -21,37 +21,37 @@ Panicked task: kernel_task
 Kext in backtrace: com.apple.iokit.IONVMeFamily(2.1)
 ```
 
-即：系统盘之外的 **Lexar NM610PRO 2TB（disk0，Windows + 数据分区）**在唤醒过程中
-一条写命令超时，IONVMeFamily 主动 panic。macOS 对内置 NVMe 的不可恢复错误
-一律 panic 处理，哪怕出事的不是启动盘。
+That is: the **Lexar NM610PRO 2TB (disk0, Windows + data partitions)** — not the system disk — had a write command
+time out during wake, and IONVMeFamily panicked deliberately. macOS handles unrecoverable errors on any internal NVMe
+with a panic, even when the affected disk is not the boot disk.
 
-## 现场环境（与 08-26 事件的共同诱因）
+## Scene Environment (shared trigger with the 08-26 incident)
 
-- 睡眠/唤醒风暴仍在继续：GP17 XHC0 XHC1 每 ~1 分钟 DarkWake 一次；
-  panic 前刚从 Standby 唤醒（WakeTime 10.975s，明显偏长）。
-- 每次 Standby/唤醒循环 = NVMe 上下电一次，对无 DRAM 的入门级盘是高危操作。
+- The sleep/wake storm was still ongoing: GP17 XHC0 XHC1 dark-waking every ~1 minute;
+  the machine had just woken from Standby before the panic (WakeTime 10.975s, clearly long).
+- Each Standby/wake cycle = one NVMe power cycle, a high-risk operation for a DRAM-less entry-level drive.
 
-## Lexar NM610PRO 健康数据（smartctl，2026-08-27）
+## Lexar NM610PRO Health Data (smartctl, 2026-08-27)
 
-- Critical Warning 0x00，介质错误 0，备用块 100%，寿命已用 24%
-- 温度正常（41°C）；已写 98.8TB / 已读 88.3TB
-- **Unsafe Shutdowns: 562**（与该机长期 panic/硬挂历史吻合）
-- Error Log Entries: 69（`smartctl -l error` 未解析出明细）
-- 固件 FW=9442
+- Critical Warning 0x00, 0 media errors, 100% spare blocks, 24% life used
+- Temperature normal (41°C); 98.8TB written / 88.3TB read
+- **Unsafe Shutdowns: 562** (consistent with this machine's long history of panics/hard hangs)
+- Error Log Entries: 69 (`smartctl -l error` yielded no parsed details)
+- Firmware FW=9442
 
-## 排查/修复方向
+## Troubleshooting/Fix Directions
 
-- [ ] **更新 Lexar 固件**（FW=9442，需用 Windows 下的 Lexar 工具）——
-      入门无 DRAM 盘的固件 bug 是这类 timeout 的常见原因。
-- [ ] 减少 NVMe 上下电频率：
-      - `sudo pmset -a disksleep 0`（当前 10 分钟）；
-      - 评估关闭 standby（`sudo pmset -a standby 0`）减少深度电源切换。
-- [ ] 治理 GP17/XHC 睡眠风暴（见 08-26 档案 P4）——两起 panic 的共同背景，
-      优先级提高。
-- [ ] 若再复发：考虑 PCIe 链路层面（ASPM，OC 可对 NVMe 设备设
-      `pci-aspm-default=0` 的 device-property），或怀疑盘体本身。
-- [ ] 数据保护：该盘已 562 次不安全关机，重要数据确认有备份。
+- [ ] **Update the Lexar firmware** (currently FW=9442; requires the Lexar tool under Windows) —
+      firmware bugs in entry-level DRAM-less drives are a common cause of such timeouts.
+- [ ] Reduce NVMe power-cycling frequency:
+      - `sudo pmset -a disksleep 0` (currently 10 minutes);
+      - evaluate disabling standby (`sudo pmset -a standby 0`) to reduce deep power transitions.
+- [ ] Address the GP17/XHC sleep storm (see P4 in the 08-26 record) — shared background of both panics;
+      priority raised.
+- [ ] If it recurs: consider the PCIe link layer (ASPM; OC can set the
+      `pci-aspm-default=0` device-property on the NVMe device), or suspect the drive itself.
+- [ ] Data protection: the drive has already accumulated 562 unsafe shutdowns; confirm important data is backed up.
 
-## 原始证据
+## Raw Evidence
 
-- panic 原始文件：本目录 `Kernel-2026-08-27-090106.panic`
+- Original panic file: `Kernel-2026-08-27-090106.panic` in this directory

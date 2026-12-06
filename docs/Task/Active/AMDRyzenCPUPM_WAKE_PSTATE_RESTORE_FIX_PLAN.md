@@ -1,103 +1,103 @@
-# AMDRyzenCPUPM 唤醒 P-state 恢复修复计划
+# AMDRyzenCPUPM Wake P-State Restore Fix Plan
 
 **Status**: 🔄 In progress (start time: 2026-11-17)
 **Created**: 2026-11-17
 **Creator**: Kimi Code
 
-## 1. 目标与背景
+## 1. Goals and Background
 
-长睡眠唤醒后，Ryzen 9 5900HX 的 P1 定义仅丢失 bit63 启用位，P0/P2 仍启用；Power Tool 因遇到首个禁用项即停止扫描，只显示 P0。当前唤醒恢复不检查 MSR 写入结果、不读回验证，随后重新采样还会把未验证的硬件表覆盖到缓存。
+After waking from long sleep, the P1 definition of the Ryzen 9 5900HX loses only the bit63 enable bit while P0/P2 remain enabled; Power Tool stops scanning at the first disabled entry and only shows P0. The current wake restore neither checks MSR write results nor reads back to verify, and the subsequent resample then overwrites the cache with the unverified hardware table.
 
-本次修复目标：
+Goals of this fix:
 
-- 唤醒后按睡前快照恢复 P-state，并校验启用位与频率字段。
-- 恢复失败时有界重试，不用未验证的硬件表覆盖 last-known-good 快照。
-- 将恢复放到 work loop，与定时采样串行执行。
-- Power Tool 正确显示非连续启用档位，并保留真实 P-state 编号映射。
-- 保持 UserClient ABI 不变，不处理独立的 90°C 热管理问题。
+- After wake, restore P-states from the pre-sleep snapshot and verify the enable bit and frequency fields.
+- Bound retries when restore fails; do not overwrite the last-known-good snapshot with the unverified hardware table.
+- Move restore into the work loop, executed serially with periodic sampling.
+- Power Tool correctly displays non-contiguous enabled entries while preserving the real P-state number mapping.
+- Keep the UserClient ABI unchanged; the separate 90°C thermal management issue is out of scope.
 
-## 2. 已确认事实与边界
+## 2. Confirmed Facts and Boundaries
 
-- 当前配置 `standby=0`、`hibernatemode=0`，本次不引入 standby/hibernate 专用路径。
-- P-state 定义逐核写入继续使用现有 `mp_rendezvous`；work loop 负责串行调用。
-- 受保护字段仅为 bit63、FID、DfsId。电压/IDD 等字段允许固件合法调整，不参与漂移判定。
-- PStateCtl 是动态选择器，只检查写入结果，不要求读回值保持不变。
-- 用户主动禁用的档位必须保持禁用；last-known-good 不是“全部启用”的固定模板。
-- P3–P7 等无效项不写回；有效/无效布局也必须与快照一致。
-- 不新增锁，不在全核屏障内调用 IOLog，不新增 panic，不自动部署或触发系统睡眠。
+- Current config is `standby=0` and `hibernatemode=0`; this round introduces no standby/hibernate-specific paths.
+- Per-core writes of P-state definitions continue to use the existing `mp_rendezvous`; the work loop is responsible for serializing the calls.
+- Protected fields are only bit63, FID, and DfsId. Voltage/IDD and similar fields may be legitimately adjusted by firmware and do not participate in drift detection.
+- PStateCtl is a dynamic selector; only the write result is checked, and the read-back value is not required to remain unchanged.
+- Entries disabled by the user must stay disabled; last-known-good is not a fixed "everything enabled" template.
+- Invalid entries such as P3–P7 are not written back; the valid/invalid layout must also match the snapshot.
+- No new locks, no IOLog inside the all-core barrier, no new panics, no automatic deployment or triggering of system sleep.
 
-## 3. 实施任务
+## 3. Implementation Tasks
 
-### T1 内核：可验证的 P-state 表读写 ✅
+### T1 Kernel: Verifiable P-State Table Read/Write ✅
 
-- 为 `dumpPstate()` 增加“只读、不更新缓存”的内部模式。
-- 增加受保护字段比较及缓存提交辅助逻辑。
-- 显式 `writePstate()` 改为检查逐核写入结果并读回验证；只有验证成功才更新缓存，失败向 UserClient 返回错误。
-- 初始开机成功读取的表作为初始缓存；用户验证通过的表成为后续睡眠快照。
+- Add a "read-only, cache-untouched" internal mode to `dumpPstate()`.
+- Add helper logic for protected-field comparison and cache commit.
+- The explicit `writePstate()` is changed to check per-core write results and verify by read-back; the cache is updated only when verification succeeds, and an error is returned to the UserClient on failure.
+- The table read successfully at initial boot becomes the initial cache; the table verified by the user becomes the subsequent sleep snapshot.
 
-### T2 内核：唤醒恢复下沉与有界重试 ✅
+### T2 Kernel: Sink Wake Restore into the Work Loop with Bounded Retries ✅
 
-- `setPowerState(1)` 只设置恢复状态、重建能量基线并恢复 work loop，不再在 PM 回调中直接执行 MSR 恢复。
-- work loop 首次唤醒 tick 执行全核写回和立即验证，50 ms 后再验证一次，覆盖短暂的固件异步重置窗口。
-- 最多恢复 5 次；失败后在屏障外记录明确日志，并保留 last-known-good 表。
-- 唤醒后的初始化不再用未经校验的 `dumpPstate()` 覆盖恢复快照，也不再无条件把 `PStateCtl` 缓存清零。
-- 再次睡眠时取消尚未完成的恢复/验证状态，避免跨周期残留；5 次预算在每次唤醒时独立重置。
-- 延迟校验失败重新进入恢复并消耗同一次唤醒的预算；所有中间失败在屏障外输出调试日志，最终失败输出警告。
-- 逐核写入结果在全核屏障内聚合；读回在 work loop 调用核执行，作为包级缓存视图校验，不宣称覆盖每核独立漂移。
+- `setPowerState(1)` only sets the restore state, rebuilds the energy baseline, and resumes the work loop; it no longer performs MSR restore directly in the PM callback.
+- The work loop's first wake tick performs the all-core write-back and immediate verification, then verifies once more after 50 ms to cover the brief firmware asynchronous reset window.
+- Restore is attempted at most 5 times; on failure, a clear log is recorded outside the barrier and the last-known-good table is kept.
+- Post-wake initialization no longer overwrites the restore snapshot with an unverified `dumpPstate()`, and no longer unconditionally clears the `PStateCtl` cache to zero.
+- On the next sleep, restore/verification state that has not completed is canceled to avoid cross-cycle residue; the 5-attempt budget resets independently at each wake.
+- Delayed-verification failure re-enters restore and consumes the same wake's budget; all intermediate failures emit debug logs outside the barrier, and the final failure emits a warning.
+- Per-core write results are aggregated inside the all-core barrier; the read-back runs on the work loop calling core as a package-level cache-view check, without claiming to cover independent per-core drift.
 
-### T3 App：非连续档位与实时刷新 ✅
+### T3 App: Non-Contiguous Entries and Live Refresh ✅
 
-- 遍历全部 8 项并筛选启用项，不再遇到首个禁用项就停止。
-- 普通 `updatePStateDef()` 同时刷新 raw 定义和频率缓存。
-- 保存启用项的真实 P-state 编号；手动选择时映射回原编号，避免压缩显示后把 P2 错写为 P1。
+- Iterate all 8 entries and filter for enabled ones instead of stopping at the first disabled entry.
+- The regular `updatePStateDef()` refreshes both the raw definitions and the frequency cache.
+- Save the real P-state numbers of enabled entries; map back to the original numbers on manual selection, avoiding writing P2 incorrectly as P1 after compressed display.
 
-### T4 审查与构建 ✅
+### T4 Review and Build ✅
 
-- 使用已配置的 External Review MCP 审查计划与代码，修复阻断问题。
-- 运行 `./Scripts/build.sh --clean`，覆盖项目标准 Release 四 scheme 构建与打包。
-- 检查最终 diff、生成文件和工作区状态，不提交 Git commit。
+- Use the configured External Review MCP to review the plan and code, fixing blocking issues.
+- Run `./Scripts/build.sh --clean`, covering the project's standard Release four-scheme build and packaging.
+- Check the final diff, generated files, and workspace state; do not create a Git commit.
 
-### T5 复核发现修复 ✅
+### T5 Re-Review Findings Fix ✅
 
-针对 2026-11-17 未提交改动的复核结果，修复以下问题：
+Based on the re-review of the 2026-11-17 uncommitted changes, fix the following issues:
 
-- 写入校验失败改返回 `kIOReturnIOError`，与权限失败 `kIOReturnNotPrivileged` 区分；App 不再把校验失败误报为“权限不足”。
-- 读回校验只比较实际读成功的项；仅当全部读取失败时才判失败。缓存也只提交读成功的项，避免不可读的 PSTATEDEF MSR 导致每次唤醒误报恢复失败。
-- `writePstate()` 仅在写入与校验都成功后清除 `pstateDumpPending` / `pstateDumpRetryExhausted`，失败的用户写入不再取消待执行的补 dump。
-- `wakePstateSkipInitDump` 在 init 消费后复位，避免未来非唤醒重初始化静默跳过 P-State dump 与 `PStateCtl` 归零。
-- 唤醒快照无有效项时直接跳过恢复，不再消耗 5 次重试并输出假失败警告。
-- App：P-State 编辑器 `CpuDfsId` 掩码由 `0x1f` 修正为 `0x3f`（与内核一致）；有效档位为空时跳过频率图绘制，避免强制解包空数组。
-- 未处理：唤醒重试窗口内再次睡眠时，`sleepState.pstate` 的 memcpy 与在执行的校验仍存在数据竞争；按“不新增锁”的约束保持现状，已在 §5 记录。
+- Write verification failure now returns `kIOReturnIOError`, distinguished from `kIOReturnNotPrivileged` for permission failures; the App no longer misreports verification failure as "insufficient permissions".
+- Read-back verification only compares entries actually read successfully; failure is declared only when all reads fail. The cache also commits only successfully read entries, avoiding repeated false wake-restore failures caused by unreadable PSTATEDEF MSRs.
+- `writePstate()` clears `pstateDumpPending` / `pstateDumpRetryExhausted` only after both write and verification succeed; a failed user write no longer cancels a pending supplementary dump.
+- `wakePstateSkipInitDump` resets after being consumed by init, avoiding a future non-wake reinitialization silently skipping the P-State dump and `PStateCtl` zeroing.
+- When the wake snapshot has no valid entries, restore is skipped directly instead of consuming the 5 retries and emitting a false failure warning.
+- App: the P-State editor's `CpuDfsId` mask corrected from `0x1f` to `0x3f` (consistent with the kernel); skip frequency map drawing when no valid entries exist, avoiding force-unwrapping an empty array.
+- Unresolved: when sleeping again within the wake-retry window, the memcpy of `sleepState.pstate` still races with the in-flight verification; kept as-is under the "no new locks" constraint, recorded in §5.
 
-### T6 真机验收（由用户执行）⏳
+### T6 On-Hardware Acceptance (Performed by the User) ⏳
 
-- 部署配套的新 kext 与新 App 后，记录冷启动 P0/P1/P2 原始值。
-- 分别执行短睡眠和长睡眠唤醒，确认启用位与频率字段和睡前一致。
-- 验证用户主动禁用项唤醒后仍保持禁用。
-- 检查恢复成功/失败日志；若失败，确认日志可见且不会静默采纳漂移表。
-- 验证 Power Tool 在非连续启用表下显示 P0/P2，手动选择 P2 时写入真实索引 2。
+- After deploying the matching new kext and App, record the cold-boot raw values of P0/P1/P2.
+- Perform short-sleep and long-sleep wakeups separately, confirming the enable bits and frequency fields match the pre-sleep values.
+- Verify that entries disabled by the user remain disabled after wake.
+- Check the restore success/failure logs; on failure, confirm the logs are visible and the drifted table is not silently adopted.
+- Verify that Power Tool shows P0/P2 under a non-contiguous enabled table, and that manually selecting P2 writes the real index 2.
 
-## 4. 验收标准
+## 4. Acceptance Criteria
 
-- Release 构建和打包成功，无新增编译警告导致的失败。
-- 睡前快照不会被未经校验的唤醒后采样覆盖。
-- 写入失败、读回失败或受保护字段漂移均进入有界重试；最终失败有日志。
-- 无屏障内日志、无新增锁、无 UserClient ABI 变化。
-- App 对 P0 enabled / P1 disabled / P2 enabled 显示两个选项，并正确映射 P2。
-- 写入后读回校验失败时，App 显示“校验失败”提示，而不是权限不足提示。
-- 真机睡眠唤醒验收未执行前，任务保持“实现完成、待真机验证”，不宣称根因已现场消除。
+- Release build and packaging succeed, with no failures caused by new compilation warnings.
+- The pre-sleep snapshot is not overwritten by unverified post-wake sampling.
+- Write failure, read-back failure, or protected-field drift all enter bounded retries; the final failure is logged.
+- No logs inside the barrier, no new locks, no UserClient ABI change.
+- The App shows two options for P0 enabled / P1 disabled / P2 enabled and maps P2 correctly.
+- When post-write read-back verification fails, the App shows a "verification failed" message rather than an insufficient-permissions message.
+- Until the on-hardware sleep/wake acceptance is executed, the task stays at "implementation complete, pending on-hardware verification" without claiming the root cause has been eliminated in the field.
 
-## 5. 风险与回滚
+## 5. Risks and Rollback
 
-- SMU 可能在延迟验证之后再次异步改表：本轮只提供立即 + 50 ms 两次校验，不做永久周期性重写；若真机日志仍显示漂移，再评估持续监测。
-- work loop 与用户态主动写 P-state 仍沿用现有并发模型；不在本次引入新锁。复核确认仍存在两个窗口：用户写入无锁清除 work loop 的恢复/复核标志；唤醒重试期间再次睡眠时 `sleepState.pstate` 的快照 memcpy 与在执行的校验可能读到撕裂值（窗口约 50 ms，后果为多一次重试）。若真机日志出现异常重试，再评估用 work loop `runAction` 串行化。
-- 恢复延后最多一个唤醒 tick，重试间隔 50 ms，避免在 PM 回调中增加等待。
-- 回滚时恢复 0.7.6 kext/App；MSR 表为易失状态，冷启动可清除测试期修改。
+- The SMU may asynchronously modify the table again after the delayed verification: this round provides only immediate + 50 ms double verification, with no permanent periodic rewriting; if on-hardware logs still show drift, continuous monitoring will be evaluated.
+- The work loop and user-space explicit P-state writes keep the existing concurrency model; no new locks are introduced this round. Re-review confirmed two remaining windows: user writes locklessly clear the work loop's restore/re-check flags; when sleeping again during wake retries, the snapshot memcpy of `sleepState.pstate` may read torn values against the in-flight verification (window ~50 ms, consequence is one extra retry). If on-hardware logs show abnormal retries, serializing via the work loop's `runAction` will be evaluated.
+- Restore is deferred by at most one wake tick with a 50 ms retry interval, avoiding added waits in the PM callback.
+- On rollback, restore the 0.7.6 kext/App; the MSR table is volatile state, and a cold boot clears test-period modifications.
 
-## 6. 执行记录
+## 6. Execution Log
 
-- 2026-11-17：完成现场只读取证、需求审查；开始实施。
-- 2026-11-17：T1/T2/T3 实现完成。唤醒恢复与延迟复核共用睡前快照；用户显式写入验证成功后取消旧恢复流程，避免新表被旧快照覆盖。
-- 2026-11-17：计划审查 APPROVED；代码经外部复审并修复用户写入回退问题后 APPROVED。最终代码通过 `./Scripts/build.sh --clean`，四 scheme Release 构建与打包成功，产物 `build/Release.zip`，SHA-256 `2d2bbb601798c9aa46a17df3ffed759d36296d66a5ada39dbc0d113283f94820`。
-- 2026-11-17：T4 完成；T6 真机睡眠/唤醒验收待用户部署后执行，任务不归档。
-- 2026-11-17：对未提交改动做复核（本地审查），发现 1 项用户可见回归与若干健壮性问题；按复核结果完成 T5 修复。`./Scripts/build.sh --clean` 四 scheme Release 构建与打包通过（0 error / 0 warning），产物 `build/Release.zip`，SHA-256 `4b6ab77dc9d9503e903c13f56355ade626812214e1229e156155c8dd1b1ec090`。外部审查 MCP 本次调用超时（600s），无有效结果；T6 真机验收待用户部署后执行。
+- 2026-11-17: Completed on-site read-only evidence gathering and requirements review; implementation started.
+- 2026-11-17: T1/T2/T3 implementation complete. Wake restore and delayed re-check share the pre-sleep snapshot; after a user's explicit write verifies successfully, the old restore flow is canceled to keep the new table from being overwritten by the old snapshot.
+- 2026-11-17: Plan review APPROVED; after external re-review of the code and a fix for the user-write rollback issue, APPROVED. The final code passes `./Scripts/build.sh --clean`; the four-scheme Release build and packaging succeed, artifact `build/Release.zip`, SHA-256 `2d2bbb601798c9aa46a17df3ffed759d36296d66a5ada39dbc0d113283f94820`.
+- 2026-11-17: T4 complete; T6 on-hardware sleep/wake acceptance awaits execution after user deployment, so the task is not archived.
+- 2026-11-17: Re-reviewed the uncommitted changes (local review), finding 1 user-visible regression and several robustness issues; completed the T5 fixes accordingly. `./Scripts/build.sh --clean` four-scheme Release build and packaging pass (0 error / 0 warning), artifact `build/Release.zip`, SHA-256 `4b6ab77dc9d9503e903c13f56355ade626812214e1229e156155c8dd1b1ec090`. The External Review MCP call timed out this time (600s) with no valid result; T6 on-hardware acceptance awaits execution after user deployment.
