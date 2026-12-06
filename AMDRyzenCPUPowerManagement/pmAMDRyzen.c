@@ -35,8 +35,8 @@ void(*pmRyzen_cpu_NMI)(int) = 0;
 void(*pmRyzen_NMI_enabled)(boolean_t) = 0;
 void(*pmRyzen_cpu_IPI)(int) = 0;
 
-// 0.7.6 (T8 / O26): -amdpdbg 调试开关在 PM 侧的镜像。
-// provider 在 start() 里同步过来；PM 侧（C 文件）的日志只在它打开时输出。
+// 0.7.6 (T8 / O26): Mirror of the -amdpdbg debug switch on the PM side.
+// The provider synchronizes it over in start(); PM-side (C file) logs are only emitted while it is enabled.
 int pmRyzen_debug_enabled = 0;
 
 
@@ -110,57 +110,59 @@ pmDispatch_t pmRyzen_cpuFuncs = {
 void pmRyzen_init_PState(){
     uint64_t p0 = pmRyzen_rdmsr_safe(pmRyzen_io_service_handle, MSR_PSTATE_0);
     
-    // 0.7.6 (Round 3 M3): 原式 `(p0 & 0xff) / ((p0 >> 8) & 0x1f)` 是**整数除法**，
-    // 分母为 0 时直接 #DE ⇒ 内核 panic（发生在 start 路径上）。
-    // 分母为 0 的两个来源：pmRyzen_rdmsr_safe() 读失败返回 0；DfsId 字段本身为 0。
-    // 读不到有效值就放弃改写固件（降级，不是崩溃）。
+    // 0.7.6 (Round 3 M3): The original expression `(p0 & 0xff) / ((p0 >> 8) & 0x1f)` is **integer division**,
+    // so a zero denominator raises #DE directly => kernel panic (on the start path).
+    // There are two sources of a zero denominator: pmRyzen_rdmsr_safe() returning 0 on a failed read; and the DfsId field itself being 0.
+    // If no valid value can be read, abandon the firmware rewrite (degrade gracefully, not a crash).
     //
-    // 0.7.6 (T8 / O13): DfsId 是 bits 13:8（**6 位**），掩码从 0x1f 改成 0x3f，
-    // 与全仓其它地方（cpp 的 dumpPstate()）保持一致 —— 原来的 0x1f 会把
-    // bit 13 截掉，DfsId ≥ 0x20 时推出的 P0 频率（进而 P1 FID）是错的。
+    // 0.7.6 (T8 / O13): DfsId is bits 13:8 (**6 bits**); the mask is changed from 0x1f to 0x3f,
+    // to stay consistent with the rest of the repo (cpp's dumpPstate()) — the original 0x1f would
+    // truncate bit 13, and the P0 frequency derived for DfsId >= 0x20 (and thus the P1 FID) would be wrong.
     uint64_t p0fid = p0 & 0xff;
     uint64_t p0dfs = (p0 >> 8) & 0x3f;
     if(p0dfs == 0 || p0fid == 0) return;
     
-    // 0.7.6 (Round 3 M3): 改成浮点除法 —— 原来的整数除法会截断小数部分，
-    // 推出来的 P0 频率（进而 P1 FID）是错的。公式与 cpp 侧 dumpPstate() 一致：
+    // 0.7.6 (Round 3 M3): Switched to floating-point division — the original integer division truncated
+    // the fractional part, so the derived P0 frequency (and thus the P1 FID) was wrong.
+    // The formula matches dumpPstate() on the cpp side:
     // clock = Fid / DfsId * 200。
     float p0spd = (float)p0fid / (float)p0dfs * 200.0F;
     
     uint64_t p1 = pmRyzen_rdmsr_safe(pmRyzen_io_service_handle, MSR_PSTATE_0 + 1);
     uint64_t p1dfs = (p1 >> 8) & 0x3f;
-    // 0.7.6 (Round 3 M3): P1 的 DfsId 为 0 会推出 p1fid = 0，写回后 P1 频率为 0
-    // （比不改写更糟）。同样放弃改写。
+    // 0.7.6 (Round 3 M3): A DfsId of 0 for P1 yields p1fid = 0, and after the write-back the P1 frequency is 0
+    // (which is worse than not rewriting). Abandon the rewrite here as well.
     if(p1dfs == 0) return;
     
     uint64_t p1fid = (uint64_t)((p0spd * 0.80F) / 200.0F * (float)p1dfs);
-    // 0.7.6 (Round 3 M3): 值域保护 —— FID 只有 8 位。
+    // 0.7.6 (Round 3 M3): Range protection — FID is only 8 bits.
     if(p1fid > 0xffULL) p1fid = 0xffULL;
-    // 0.7.6 (Round 4 M4): FID == 0 的护栏 —— 写进去会让 P1 的频率变成
-    // 0/DfsId*200 = 0 MHz（比不改写更糟）。O13 把 DfsId 掩码放宽到 6 位后
-    // p0dfs 变大、p1fid 变小，命中概率略有上升
-    //（可构造：p0fid=64, p0dfs=63, p1dfs=1 ⇒ trunc(0.8·64·1/63)=0）。
+    // 0.7.6 (Round 4 M4): Guard rail for FID == 0 — writing it would make the P1 frequency become
+    // 0/DfsId*200 = 0 MHz (worse than not rewriting). After O13 widened the DfsId mask to 6 bits,
+    // p0dfs grows and p1fid shrinks, so the probability of hitting this is slightly higher
+    // (constructible: p0fid=64, p0dfs=63, p1dfs=1 => trunc(0.8*64*1/63)=0).
     if(p1fid == 0) return;
     
-    // bit63 = PstateEn（1 == enabled）—— 把固件的 P-state 表打开。
+    // bit63 = PstateEn (1 == enabled) — turns on the firmware's P-state table.
     uint64_t p1new = (p1 & ~0xFFULL) | p1fid | (1ULL << 63);
     
-    // 0.7.6 (T8 / O26): 原来用裸 wrmsr64 改写固件 P1 定义 ——
-    // 裸写失败时无从得知，P1 定义可能被写坏却不知情。
-    // 改用 pmRyzen_wrmsr_safe（走 provider 的 write_msr，可失败可检测）。
-    // Q2 决策 (a)：保留改写，但加保护。
+    // 0.7.6 (T8 / O26): The firmware P1 definition was originally rewritten with a bare wrmsr64 —
+    // when a bare write fails there is no way to know, so the P1 definition could be corrupted unnoticed.
+    // Switched to pmRyzen_wrmsr_safe (which goes through the provider's write_msr and can fail detectably).
+    // Q2 decision (a): keep the rewrite, but add protection.
     //
-    // 0.7.6 (Round 4 M2): 「可检测」是**有条件的** —— write_msr() 在
-    // _wrmsr_carefully 缺失时回退到裸 wrmsr64 并恒返回成功，那种配置下
-    // 下面的失败分支永远不会触发。写入本身在两条路径上都会发生。
+    // 0.7.6 (Round 4 M2): "Detectable" is **conditional** — write_msr() falls back to a bare wrmsr64
+    // and always reports success when _wrmsr_carefully is missing; under such a configuration the
+    // failure branch below never triggers. The write itself happens on both paths.
     if(!pmRyzen_wrmsr_safe(pmRyzen_io_service_handle, MSR_PSTATE_0 + 1, p1new)){
         IOLog("AMDCPUSupport::pmRyzen_init_PState WARN: failed to write MSR 0x%X, "
               "P1 definition left unchanged\n", MSR_PSTATE_0 + 1);
         return;
     }
     
-    // 0.7.6 (T8 / O26): 改写前后的值在 -amdpdbg 下打印 ——
-    // 开机改写固件定义是"看不见"的动作，出了问题只能靠日志回溯。
+    // 0.7.6 (T8 / O26): The values before and after the rewrite are printed under -amdpdbg —
+    // rewriting the firmware definition at boot is an "invisible" action, so if something goes
+    // wrong the only recourse is to retrace it through the logs.
     if(pmRyzen_debug_enabled){
         IOLog("AMDCPUSupport::pmRyzen_init_PState: P0 fid=%llu dfs=%llu (%.1f MHz); "
               "P1 def 0x%llX -> 0x%llX (fid %llu -> %llu)\n",
@@ -189,9 +191,9 @@ inline void set_PState(pmProcessor_t *cpu, uint8_t state){
 
 void pmRyzen_doPState_reset(){
     uint32_t cn = cpu_number();
-    // 0.7.6 (Round 3 M2): pmRyzen_cpus 是 XNU_MAX_CPU(64) 项的定长数组。
-    // 逻辑核数超过数组长度时 cpu_number() 会越界 ⇒ 越界写破坏相邻内存。
-    // 这类核在拓扑遍历时就没被注册（同样按 XNU_MAX_CPU 跳过），直接跳过。
+    // 0.7.6 (Round 3 M2): pmRyzen_cpus is a fixed-length array with XNU_MAX_CPU (64) entries.
+    // When the logical CPU count exceeds the array length, cpu_number() goes out of bounds => an out-of-bounds write corrupts adjacent memory.
+    // Such cores were never registered during topology traversal (they are likewise skipped at XNU_MAX_CPU), so skip them directly.
     if(cn >= XNU_MAX_CPU) return;
     pmProcessor_t *self = &pmRyzen_cpus[cn];
     self->PState = 8;
@@ -208,17 +210,20 @@ boolean_t pmRyzen_init(void *handle){
     
     pmRyzen_io_service_handle = handle;
     
-    // 0.7.6: 符号缺失时不能解引用。
+    // 0.7.6: Must not dereference when a symbol is missing.
     //
-    // _pmDispatch / _pmUnRegister 缺失 ⇒ 无法注册 pmDispatch，本 kext 的
-    // PM 能力整体不可用 ⇒ 初始化失败（调用方据此让 start() 返回 false，
-    // 服务不发布），而不是空指针解引用把内核带崩。
+    // _pmDispatch / _pmUnRegister missing => pmDispatch cannot be registered, so this kext's
+    // PM capability as a whole is unavailable => initialization fails (the caller then makes start()
+    // return false and the service is not published), instead of dereferencing a null pointer and
+    // bringing the kernel down.
     //
-    // _tscFreq 缺失 ⇒ idle 回调里的时间基线（eff_timeacc / 阈值）没有意义。
-    // 采用**优雅降级**（不是初始化失败）：见下面 _tscFreq 分支的说明。
+    // _tscFreq missing => the time baseline in the idle callback (eff_timeacc / thresholds) is meaningless.
+    // Use **graceful degradation** (not an initialization failure): see the description of the _tscFreq
+    // branch below.
     //
-    // _i386_cpu_IPI 缺失只影响停止路径（发 IPI 唤醒 idle CPU），
-    // 在调用点判空降级即可，不必让整个服务起不来。
+    // A missing _i386_cpu_IPI only affects the stop path (sending an IPI to wake an idle CPU);
+    // a null check with degradation at the call site is enough, there is no need to keep the whole
+    // service from starting.
     if(!pmRyzen_symtable._pmDispatch || !pmRyzen_symtable._pmUnRegister){
         IOLog("AMDCPUSupport::pmRyzen_init WARN: _pmDispatch/_pmUnRegister missing, PM registration impossible\n");
         pmRyzen_num_phys = 0;
@@ -226,11 +231,11 @@ boolean_t pmRyzen_init(void *handle){
         return false;
     }
     
-    // _tscFreq 缺失 ⇒ idle 回调里的时间基线（eff_timeacc / 阈值）没有意义。
-    // 不让整个服务起不来，而是降级：pmRyzen_tsc_freq 保持 0，
-    // pmRyzen_machine_idle() 会跳过基于负载的 P-state 自动伸缩
-    // （否则阈值全为 0，CPU 会被钉死在 P0，既费电又发热）。
-    // 包级功率测量同样由调用方（AMDRyzenCPUPowerManagement.cpp）单独降级。
+    // _tscFreq missing => the time baseline in the idle callback (eff_timeacc / thresholds) is meaningless.
+    // Rather than keeping the whole service from starting, degrade gracefully: pmRyzen_tsc_freq stays 0,
+    // and pmRyzen_machine_idle() skips load-based automatic P-state scaling
+    // (otherwise all thresholds would be 0 and the CPU would be pinned to P0, wasting power and generating heat).
+    // Package-level power measurement is likewise degraded separately by the caller (AMDRyzenCPUPowerManagement.cpp).
     if(!pmRyzen_symtable._tscFreq){
         IOLog("AMDCPUSupport::pmRyzen_init WARN: _tscFreq missing, "
               "idle-based P-state scaling disabled\n");
@@ -268,17 +273,18 @@ boolean_t pmRyzen_init(void *handle){
         
         while (core) {
             x86_lcpu_t *lcpu = core->lcpus;
-            // 0.7.6 (Round 2 F2): 只统计"至少有一个 lcpu 注册成功"的物理核。
-            // 原来无条件 pmRyzen_num_phys++，在 >64 逻辑核的机器上会出现
-            // num_phys > num_logi（甚至 >64）—— 而用户态拿它当 effFreq_perCore
-            // 的循环上界，会越界读并把相邻内存拷给用户态。
+            // 0.7.6 (Round 2 F2): Only count physical cores where "at least one lcpu registered successfully".
+            // The original code incremented pmRyzen_num_phys unconditionally, so on machines with more
+            // than 64 logical CPUs num_phys could exceed num_logi (even exceed 64) — and userspace uses
+            // it as the loop upper bound for effFreq_perCore, so it would read out of bounds and copy
+            // adjacent memory to userspace.
             int coreRegistered = 0;
             
             while (lcpu) {
-                // 0.7.6: 越界检查。cpu_num 来自内核拓扑，理论上不会超过
-                // XNU_MAX_CPU，但 pmRyzen_cpunum_to_lcpu / pmRyzen_cpus 都是
-                // 定长数组，越界写会踩坏内存（而且这几个 helper 在全核屏障
-                // 内被调用，踩坏的后果是整机死锁）。
+                // 0.7.6: Bounds check. cpu_num comes from the kernel topology and in theory never exceeds
+                // XNU_MAX_CPU, but pmRyzen_cpunum_to_lcpu / pmRyzen_cpus are both
+                // fixed-length arrays, and an out-of-bounds write would corrupt memory (and since these
+                // helpers are called inside an all-core barrier, corrupting memory means a whole-machine deadlock).
                 if(lcpu->cpu_num >= XNU_MAX_CPU){
                     IOLog("AMDCPUSupport::pmRyzen_init WARN: lcpu cpu_num %u out of range (max %u), skipped\n",
                           lcpu->cpu_num, (unsigned int)(XNU_MAX_CPU - 1));
@@ -330,11 +336,12 @@ void pmRyzen_stop(){
     
     //Make sure all cores exited idle thread.
     //
-    // 0.7.6: 这个循环以前可以永远转下去。
-    // 非 MWAIT 构建下 pmRyzen_exit_idle() 恒返回 true，于是
-    // while(exit_idle(...)) 永不退出 —— kext 停止路径上无限发 IPI，
-    // 整机失去响应。现在 exit_idle() 会按 CPU 是否真的醒来返回，
-    // 并且这里再加一道迭代次数上限兜底，任何情况下都能收敛。
+    // 0.7.6: This loop could previously run forever.
+    // In non-MWAIT builds pmRyzen_exit_idle() always returned true, so
+    // while(exit_idle(...)) never exited — the kext stop path sent IPIs endlessly,
+    // and the whole machine became unresponsive. Now exit_idle() returns according to
+    // whether the CPU really woke up, and an iteration cap is added here as a backstop,
+    // so it converges under any circumstances.
     for (int i = 0; i < pmRyzen_num_logi; i++) {
         if(i >= XNU_MAX_CPU) break;
         x86_lcpu_t *lcpu = pmRyzen_cpunum_to_lcpu[i];
@@ -360,10 +367,10 @@ float pmRyzen_avgload_pcpu(uint32_t cpu){
     float loadacc = 0;
     int num_lcpus = 0;
     
-    // 0.7.6 (Round 2 F3): 这里原来裸解引用 pmRyzen_cpunum_to_lcpu[cpu]->core，
-    // 而本函数由用户态 selector 6 可达（索引由 logical/physical 推导）。
-    // 若拓扑里 cpu_num 不连续（有空洞），命中空洞就是 NULL 解引用
-    // —— 用户态一次调用即可把内核带崩。改走带边界/NULL 检查的 helper。
+    // 0.7.6 (Round 2 F3): This used to dereference pmRyzen_cpunum_to_lcpu[cpu]->core directly,
+    // and this function is reachable from userspace via selector 6 (the index is derived from logical/physical).
+    // If cpu_num is not contiguous in the topology (there are gaps), hitting a gap is a NULL dereference
+    // — a single userspace call would bring the kernel down. Now it goes through the helper with bounds/NULL checks.
     x86_lcpu_t *entry = pmRyzen_get_lcpu(cpu);
     if(entry == NULL || entry->core == NULL) return 0.0f;
     
@@ -372,7 +379,7 @@ float pmRyzen_avgload_pcpu(uint32_t cpu){
         if(lcpu->cpu_num < XNU_MAX_CPU){
             float idleAccd = (float)pmRyzen_cpus[lcpu->cpu_num].eff_idleaccd;
             float timeAccd = (float)pmRyzen_cpus[lcpu->cpu_num].eff_timeaccd;
-            // 0.7.6: timeAccd 可能为 0（还没到采样窗口），除法会产生 inf/NaN。
+            // 0.7.6: timeAccd may be 0 (the sampling window has not been reached yet), and the division would produce inf/NaN.
             if(timeAccd > 0)
                 loadacc += 1 - idleAccd / timeAccd;
         }
@@ -387,11 +394,12 @@ float pmRyzen_avgload_pcpu(uint32_t cpu){
 uint32_t pmRyzen_last_woken_cpu=0;
 //uint32_t pmRyzen_last_idle_cpu=0;
 
-// 0.7.6 (Round 3 M2): pmRyzen_cpus[] 是 XNU_MAX_CPU(64) 项的定长数组。
-// 逻辑核数超过 64 时 cpu_number() 会越界。这类核在拓扑遍历时没被注册
-// （没有逐核记账的意义），但 idle 回调照样会被 XNU 调用 —— 不能直接返回，
-// 那会让这些核永远空转。退化方案：状态指向这个静态暂存结构，记账写进去
-// （无意义但无害），idle 等待照常执行。
+// 0.7.6 (Round 3 M2): pmRyzen_cpus[] is a fixed-length array with XNU_MAX_CPU (64) entries.
+// When the logical CPU count exceeds 64, cpu_number() goes out of bounds. Such cores are not registered
+// during topology traversal (there is no point in per-core accounting), but the idle callback is still
+// called by XNU for them — returning directly is not an option, since that would leave those cores
+// spinning forever. Degraded approach: the state points at this static scratch struct, and the accounting
+// is written into it (meaningless but harmless), while the idle wait proceeds as usual.
 static pmProcessor_t pmRyzen_untracked_cpu;
 
 uint64_t pmRyzen_machine_idle(uint64_t maxDur){
@@ -459,12 +467,12 @@ uint64_t pmRyzen_machine_idle(uint64_t maxDur){
     self->eff_timeacc += tscnow - self->last_start_tsc;
     self->eff_idleacc += tscela;
 
-    // 0.7.6: pmRyzen_tsc_freq == 0 表示 _tscFreq 符号缺失、时间基线不可用。
-    // 此时 pmRyzen_effective_timetsc / p_sutsc / p_sdtsc 全为 0，
-    // 走进这个分支会永远走"升档"分支（rt > 0），把 CPU 钉死在 P0。
-    // 所以这里直接跳过基于负载的 P-state 自动伸缩（降级，不是崩溃）。
-    // 0.7.6 (Round 3 M2): 未注册的核（tracked == false）不参与自动伸缩 ——
-    // 它们共用同一个暂存结构，负载历史没有意义。
+    // 0.7.6: pmRyzen_tsc_freq == 0 means the _tscFreq symbol is missing and the time baseline is unavailable.
+    // At that point pmRyzen_effective_timetsc / p_sutsc / p_sdtsc are all 0, so
+    // entering this branch would always take the "step up" branch (rt > 0), pinning the CPU to P0.
+    // Therefore load-based automatic P-state scaling is skipped here (degrade gracefully, not a crash).
+    // 0.7.6 (Round 3 M2): Unregistered cores (tracked == false) do not take part in automatic scaling —
+    // they share the same scratch struct, so their load history is meaningless.
     if(tracked && pmRyzen_tsc_freq > 0 && self->eff_timeacc > pmRyzen_effective_timetsc){
 //        self->eff_load = 1 - (float)self->eff_idleacc / (float)self->eff_timeacc;
         uint64_t rt = self->eff_timeacc - self->eff_idleacc;
@@ -507,15 +515,15 @@ uint64_t pmRyzen_machine_idle(uint64_t maxDur){
     self->last_start_tsc = tscnow;
     self->last_idle_length = tscela;
     
-    // 0.7.6 (Round 3 M2): 只记录已注册的核，保证 pmRyzen_last_woken_cpu
-    // 永远 < XNU_MAX_CPU（pmRyzen_choose_cpu() 会用它索引 pmRyzen_cpus[]）。
+    // 0.7.6 (Round 3 M2): Only record registered cores, guaranteeing that pmRyzen_last_woken_cpu
+    // is always < XNU_MAX_CPU (pmRyzen_choose_cpu() uses it to index pmRyzen_cpus[]).
     if(tracked) pmRyzen_last_woken_cpu = cn;
     return 0;
 }
 
 boolean_t pmRyzen_exit_idle(x86_lcpu_t *lcpu){
     
-    // 0.7.6: 越界检查（pmRyzen_cpus 是定长数组）。
+    // 0.7.6: Bounds check (pmRyzen_cpus is a fixed-length array).
     if(lcpu == NULL || lcpu->cpu_num >= XNU_MAX_CPU) return false;
     
     pmProcessor_t *target = &pmRyzen_cpus[lcpu->cpu_num];
@@ -546,11 +554,12 @@ boolean_t pmRyzen_exit_idle(x86_lcpu_t *lcpu){
     target->arm_flag = 1;
 //    pmRyzen_exit_idle_ipi_c++;
     
-    // 0.7.6: 非 MWAIT 构建下没有 monitor/mwait，CPU 只能靠挂起的中断离开
-    // idle 状态。以前这里无条件 return true —— pmRyzen_stop() 的
-    // while(exit_idle(...)) 因此永远转下去（每次迭代还发一个 IPI），
-    // kext 停止路径上整机挂死。
-    // 现在按 CPU 是否真的醒来返回：还在 idle 里就继续报 true。
+    // 0.7.6: In non-MWAIT builds there is no monitor/mwait, so the CPU can only leave the
+    // idle state via a pending interrupt. This used to unconditionally return true — pmRyzen_stop()'s
+    // while(exit_idle(...)) therefore spun forever (sending an IPI on every iteration),
+    // hanging the whole machine on the kext stop path.
+    // Now it returns according to whether the CPU really woke up: while still in idle it keeps
+    // reporting true.
     if(target->cpu_awake){
         pmRyzen_exit_idle_false_c++;
         return false;
@@ -566,8 +575,8 @@ int pmRyzen_choose_cpu(int startCPU, int endCPU, int preferredCPU){
   
 //    return preferredCPU;
     
-    // 0.7.6 (Round 3 M2): preferredCPU 由 XNU 传入，可能超出 pmRyzen_cpus[]
-    // 的范围（逻辑核数 > 64）⇒ 越界读。pmRyzen_last_woken_cpu 同理。
+    // 0.7.6 (Round 3 M2): preferredCPU is passed in by XNU and may exceed the range of pmRyzen_cpus[]
+    // (logical CPU count > 64) => an out-of-bounds read. pmRyzen_last_woken_cpu is the same.
     if(preferredCPU >= 0 && preferredCPU < XNU_MAX_CPU && pmRyzen_cpus[preferredCPU].cpu_awake)
         return preferredCPU;
 
@@ -583,7 +592,7 @@ int pmRyzen_choose_cpu(int startCPU, int endCPU, int preferredCPU){
 }
 
 pmProcessor_t* pmRyzen_get_processor(uint32_t cpu){
-    // 0.7.6 (Round 3 M2): 越界检查（pmRyzen_cpus 是定长数组）。
+    // 0.7.6 (Round 3 M2): Bounds check (pmRyzen_cpus is a fixed-length array).
     if(cpu >= XNU_MAX_CPU) return NULL;
     return &pmRyzen_cpus[cpu];
 }

@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 #
-# SMCAMDProcessor 本地/CI 一键打包脚本
+# SMCAMDProcessor one-click local/CI packaging script
 #
-# 流程:依赖准备 -> 4 个 scheme 构建 -> 清理 -> 扁平化归档 -> zip -> 产物摘要
+# Flow: dependency preparation -> build 4 schemes -> cleanup -> flattened archive -> zip -> artifact summary
 #
-# 用法:./Scripts/build.sh [选项]
-# 详见 --help
+# Usage: ./Scripts/build.sh [options]
+# See --help for details
 #
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# macOS zip 默认会写入 __MACOSX 资源叉目录,导出该变量关闭该行为
+# macOS zip writes a __MACOSX resource fork directory by default; export this variable to disable it
 export COPYFILE_DISABLE=1
 
 PROJECT="SMCAMDProcessor.xcodeproj"
@@ -33,52 +33,52 @@ die()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-用法:./Scripts/build.sh [选项]
+Usage: ./Scripts/build.sh [options]
 
-选项:
-  --configuration <Release|Debug>  构建配置 (默认: Release)
-  --arch <arch[,arch...]>         目标架构,逗号分隔 (默认: x86_64)
-  --derived-data <dir>             DerivedData 路径 (默认: build/DerivedData)
-  --out <dir>                      归档目录 (默认: build/Release)
-  --zip <file>                     压缩包路径 (默认: build/Release.zip)
-  --vsmc-ref <ref>                 VirtualSMC 分支/tag/commit (默认: master)
-  --skip-deps                      跳过依赖准备
-  --clean                          构建前清空 DerivedData 与输出目录
-  --no-zip                         只产出归档目录,不打包
-  --verbose                        输出完整 xcodebuild 日志
-  -h, --help                       显示本帮助
+Options:
+  --configuration <Release|Debug>  Build configuration (default: Release)
+  --arch <arch[,arch...]>         Target architectures, comma separated (default: x86_64)
+  --derived-data <dir>             DerivedData path (default: build/DerivedData)
+  --out <dir>                      Archive directory (default: build/Release)
+  --zip <file>                     Archive path (default: build/Release.zip)
+  --vsmc-ref <ref>                 VirtualSMC branch/tag/commit (default: master)
+  --skip-deps                      Skip dependency preparation
+  --clean                          Clear DerivedData and output directories before building
+  --no-zip                         Produce the archive directory only, do not package
+  --verbose                        Print the full xcodebuild log
+  -h, --help                       Show this help
 
-产物布局(build/Release.zip 解压后根目录):
+Artifact layout (root of the extracted build/Release.zip):
   AMDRyzenCPUPowerManagement.kext/
   SMCAMDProcessor.kext/
-  AMD Power Gadget.app/     (内含 Contents/Library/LoginItems/APGLaunchHelper.app)
+  AMD Power Gadget.app/     (contains Contents/Library/LoginItems/APGLaunchHelper.app)
 EOF
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --configuration) CONFIGURATION="${2:?--configuration 需要参数}"; shift 2 ;;
-        --arch)          ARCHS="${2:?--arch 需要参数}"; shift 2 ;;
-        --derived-data)  DERIVED_DATA="${2:?--derived-data 需要参数}"; shift 2 ;;
-        --out)           OUT_DIR="${2:?--out 需要参数}"; shift 2 ;;
-        --zip)           ZIP_FILE="${2:?--zip 需要参数}"; shift 2 ;;
-        --vsmc-ref)      VSMC_REF="${2:?--vsmc-ref 需要参数}"; shift 2 ;;
-        --with-lilu)     die "--with-lilu 已移除:Lilu.kext 现为必需依赖" ;;
+        --configuration) CONFIGURATION="${2:?--configuration requires an argument}"; shift 2 ;;
+        --arch)          ARCHS="${2:?--arch requires an argument}"; shift 2 ;;
+        --derived-data)  DERIVED_DATA="${2:?--derived-data requires an argument}"; shift 2 ;;
+        --out)           OUT_DIR="${2:?--out requires an argument}"; shift 2 ;;
+        --zip)           ZIP_FILE="${2:?--zip requires an argument}"; shift 2 ;;
+        --vsmc-ref)      VSMC_REF="${2:?--vsmc-ref requires an argument}"; shift 2 ;;
+        --with-lilu)     die "--with-lilu has been removed: Lilu.kext is now a required dependency" ;;
         --skip-deps)     SKIP_DEPS=1; shift ;;
         --clean)         DO_CLEAN=1; shift ;;
         --no-zip)        DO_ZIP=0; shift ;;
         --verbose)       VERBOSE=1; shift ;;
         -h|--help)       usage; exit 0 ;;
-        *)               die "未知参数: $1 (用 --help 查看用法)" ;;
+        *)               die "Unknown argument: $1 (use --help for usage)" ;;
     esac
 done
 
 case "$CONFIGURATION" in
     Release|Debug) ;;
-    *) die "不支持的构建配置: $CONFIGURATION" ;;
+    *) die "Unsupported build configuration: $CONFIGURATION" ;;
 esac
 
-# 统一为绝对路径:后续流程存在 cd,相对路径会解析到错误位置
+# Normalize to absolute paths: later steps involve cd, so relative paths would resolve to the wrong location
 abspath() {
     case "$1" in
         /*) printf '%s\n' "$1" ;;
@@ -89,24 +89,24 @@ DERIVED_DATA="$(abspath "$DERIVED_DATA")"
 OUT_DIR="$(abspath "$OUT_DIR")"
 ZIP_FILE="$(abspath "$ZIP_FILE")"
 
-# rm -rf 目标护栏:禁止空路径与根目录
+# rm -rf target guard: reject empty paths and the root directory
 for p in "$DERIVED_DATA" "$OUT_DIR" "$ZIP_FILE"; do
     case "$p" in
-        ""|"/") die "拒绝使用危险路径: '$p'" ;;
+        ""|"/") die "Refusing to use a dangerous path: '$p'" ;;
     esac
 done
 
-# ---------------------------------------------------------------- 前置检查 --
-command -v xcodebuild >/dev/null 2>&1 || die "未找到 xcodebuild,请先安装 Xcode 并执行 xcode-select"
-command -v git        >/dev/null 2>&1 || die "未找到 git"
-command -v ditto      >/dev/null 2>&1 || die "未找到 ditto"
-[ -f "$ROOT/$PROJECT/project.pbxproj" ] || die "工程文件缺失: $PROJECT"
+# ------------------------------------------------------------ prerequisite checks --
+command -v xcodebuild >/dev/null 2>&1 || die "xcodebuild not found, please install Xcode and run xcode-select"
+command -v git        >/dev/null 2>&1 || die "git not found"
+command -v ditto      >/dev/null 2>&1 || die "ditto not found"
+[ -f "$ROOT/$PROJECT/project.pbxproj" ] || die "Project file missing: $PROJECT"
 
 if [ "$DO_ZIP" -eq 1 ]; then
-    command -v zip >/dev/null 2>&1 || die "未找到 zip"
+    command -v zip >/dev/null 2>&1 || die "zip not found"
 fi
 
-# 归档架构参数
+# Archive architecture arguments
 ARCH_ARGS=()
 OLDIFS=$IFS
 IFS=','
@@ -116,93 +116,98 @@ for a in $ARCHS; do
     fi
 done
 IFS=$OLDIFS
-[ ${#ARCH_ARGS[@]} -gt 0 ] || die "--arch 不能为空"
+[ ${#ARCH_ARGS[@]} -gt 0 ] || die "--arch must not be empty"
 
 PRODUCTS_DIR="$DERIVED_DATA/Build/Products/$CONFIGURATION"
 LOG_FILE="$ROOT/build/build.log"
 
-# ---------------------------------------------------------------- 依赖准备 --
-# 本地布局:预编译依赖可能放在仓库外的 ../sdk 下(Lilu.kext / VirtualSMC.kext,
-# 见 .gitignore)。Xcode 的 HEADER_SEARCH_PATHS 指向仓库内的 Lilu.kext /
-# VirtualSMC.kext,所以这里在仓库内建立软链,避免为了"凑齐依赖"而联网下载。
-# CI 没有 ../sdk,行为与之前完全一致。
+# ------------------------------------------------------- dependency preparation --
+# Local layout: prebuilt dependencies may live outside the repository under ../sdk
+# (Lilu.kext / VirtualSMC.kext, see .gitignore). Xcode's HEADER_SEARCH_PATHS points to
+# Lilu.kext / VirtualSMC.kext inside the repository, so we create symlinks here to
+# avoid downloading over the network just to "collect the dependencies".
+# CI has no ../sdk, so its behaviour is exactly as before.
 link_local_sdk_dep() {
     local name="$1" target="../sdk/$1"
     [ -e "$ROOT/$target" ] || return 0
     if [ -e "$ROOT/$name" ]; then
         return 0
     fi
-    # 断链软链(目标被删)必须先删掉,否则下面的检查会当成"已就绪",
-    # 却又因文件不可达而回到联网下载分支。
+    # A broken symlink (target deleted) must be removed first, otherwise the check
+    # below treats it as "already ready" while the file is unreachable, and we fall
+    # back to the download branch.
     if [ -L "$ROOT/$name" ]; then
         rm -f "$ROOT/$name"
     fi
-    ln -s "$target" "$ROOT/$name" && log "已建立软链 $name -> $target"
+    ln -s "$target" "$ROOT/$name" && log "Created symlink $name -> $target"
 }
 
 prepare_mackernel_sdk() {
     if [ -f "$ROOT/MacKernelSDK/Library/universal/libkmod.a" ]; then
-        log "MacKernelSDK 已就绪"
+        log "MacKernelSDK is ready"
         return 0
     fi
-    log "初始化 MacKernelSDK 子模块"
+    log "Initializing MacKernelSDK submodule"
     git -C "$ROOT" submodule update --init --recursive \
-        || die "MacKernelSDK 子模块初始化失败(网络问题?可手动执行 git submodule update --init --recursive)"
+        || die "MacKernelSDK submodule initialization failed (network problem? run git submodule update --init --recursive manually)"
 }
 
 prepare_virtual_smc() {
-    # 两种满足方式:
-    #   a) 源码克隆布局(仓库根下的 VirtualSMC/)—— CI 用这个
-    #   b) 预编译 kext 布局(VirtualSMC.kext/Contents/Resources/VirtualSMCSDK)
-    #      —— 本地布局用这个。kext 编译只需要 b:Xcode 的 HEADER_SEARCH_PATHS
-    #      指向 ${PROJECT_DIR}/VirtualSMC.kext/Contents/Resources,
-    #      ${PROJECT_DIR}/VirtualSMC 只是冗余搜索路径,目录不存在不影响编译。
+    # Two ways to satisfy the dependency:
+    #   a) source clone layout (VirtualSMC/ in the repository root) - used by CI
+    #   b) prebuilt kext layout (VirtualSMC.kext/Contents/Resources/VirtualSMCSDK)
+    #      - used by the local layout. Building the kext only needs b: Xcode's
+    #      HEADER_SEARCH_PATHS points to ${PROJECT_DIR}/VirtualSMC.kext/Contents/Resources,
+    #      while ${PROJECT_DIR}/VirtualSMC is only a redundant search path, and a
+    #      non-existent directory does not affect the build.
     if [ -f "$ROOT/VirtualSMC/VirtualSMCSDK/kern_vsmcapi.hpp" ]; then
-        log "VirtualSMC 已就绪(源码布局)"
+        log "VirtualSMC is ready (source layout)"
         return 0
     fi
     if [ -f "$ROOT/VirtualSMC.kext/Contents/Resources/VirtualSMCSDK/kern_vsmcapi.hpp" ]; then
-        log "VirtualSMC 已就绪(预编译 kext 布局)"
+        log "VirtualSMC is ready (prebuilt kext layout)"
         return 0
     fi
-    log "克隆 VirtualSMC (ref: $VSMC_REF)"
+    log "Cloning VirtualSMC (ref: $VSMC_REF)"
     rm -rf "$ROOT/VirtualSMC"
     if ! git clone --depth 1 --branch "$VSMC_REF" \
             https://github.com/acidanthera/VirtualSMC.git "$ROOT/VirtualSMC" >/dev/null 2>&1; then
-        # --branch 不接受 commit SHA,回退到完整克隆后再 checkout
-        warn "--branch 克隆失败,尝试完整克隆后 checkout $VSMC_REF"
+        # --branch does not accept a commit SHA, so fall back to a full clone followed by checkout
+        warn "--branch clone failed, trying a full clone and then checking out $VSMC_REF"
         rm -rf "$ROOT/VirtualSMC"
         git clone https://github.com/acidanthera/VirtualSMC.git "$ROOT/VirtualSMC" >/dev/null 2>&1 \
-            || die "VirtualSMC 克隆失败,请检查网络或改用 --vsmc-ref 指定分支/tag"
+            || die "VirtualSMC clone failed, please check the network or use --vsmc-ref to specify a branch/tag"
         git -C "$ROOT/VirtualSMC" checkout "$VSMC_REF" \
-            || die "VirtualSMC checkout $VSMC_REF 失败"
+            || die "VirtualSMC checkout $VSMC_REF failed"
     fi
     [ -f "$ROOT/VirtualSMC/VirtualSMCSDK/kern_vsmcapi.hpp" ] \
-        || die "VirtualSMC 克隆完成但未找到 VirtualSMCSDK/kern_vsmcapi.hpp,ref 可能不兼容"
+        || die "VirtualSMC clone finished but VirtualSMCSDK/kern_vsmcapi.hpp was not found, the ref may be incompatible"
 }
 
 prepare_lilu() {
-    # Lilu.kext 提供 Headers/kern_efi.hpp 等内核头,kext 编译强依赖。
-    # 等价于官方 bootstrap.sh 的默认(prebuilt)模式,但不 eval 远程脚本。
+    # Lilu.kext provides kernel headers such as Headers/kern_efi.hpp; building the
+    # kext depends on it strongly. Equivalent to the default (prebuilt) mode of the
+    # official bootstrap.sh, but without eval'ing a remote script.
     if [ -f "$ROOT/Lilu.kext/Contents/Resources/Headers/kern_api.hpp" ]; then
-        log "Lilu.kext 已就绪"
+        log "Lilu.kext is ready"
         return 0
     fi
     local tag url tmp manifest
     manifest="$(curl -Lfs https://api.github.com/repos/acidanthera/Lilu/releases/latest)" \
-        || die "获取 Lilu 最新版本号失败(GitHub API 不可达或触发限流?)"
+        || die "Failed to fetch the latest Lilu release tag (GitHub API unreachable or rate limited?)"
     tag="$(printf '%s' "$manifest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')"
-    [ -n "$tag" ] || die "未能解析 Lilu 最新版本号"
+    [ -n "$tag" ] || die "Failed to parse the latest Lilu release tag"
 
     url="https://github.com/acidanthera/Lilu/releases/download/${tag}/Lilu-${tag}-DEBUG.zip"
-    tmp="$(mktemp -d)" || die "创建临时目录失败"
-    log "下载 Lilu $tag"
-    curl -Lfs -o "$tmp/lilu.zip" "$url" || { rm -rf "$tmp"; die "Lilu 下载失败: $url"; }
-    unzip -q "$tmp/lilu.zip" -d "$tmp" || { rm -rf "$tmp"; die "Lilu 压缩包解压失败"; }
-    [ -d "$tmp/Lilu.kext" ] || { rm -rf "$tmp"; die "Lilu 压缩包中未找到 Lilu.kext"; }
+    tmp="$(mktemp -d)" || die "Failed to create a temporary directory"
+    log "Downloading Lilu $tag"
+    curl -Lfs -o "$tmp/lilu.zip" "$url" || { rm -rf "$tmp"; die "Lilu download failed: $url"; }
+    unzip -q "$tmp/lilu.zip" -d "$tmp" || { rm -rf "$tmp"; die "Failed to extract the Lilu archive"; }
+    [ -d "$tmp/Lilu.kext" ] || { rm -rf "$tmp"; die "Lilu.kext was not found in the archive"; }
 
-    # 若 Lilu.kext 是指向仓库外依赖的软链,只删软链本身 ——
-    # rm -rf 虽不会跟随软链,但这里显式区分,避免误删 ../sdk/Lilu.kext。
+    # If Lilu.kext is a symlink to a dependency outside the repository, remove only the
+    # symlink itself - rm -rf does not follow symlinks, but we distinguish them
+    # explicitly here to avoid deleting ../sdk/Lilu.kext by mistake.
     if [ -L "$ROOT/Lilu.kext" ]; then
         rm -f "$ROOT/Lilu.kext"
     else
@@ -211,14 +216,15 @@ prepare_lilu() {
     mv "$tmp/Lilu.kext" "$ROOT/Lilu.kext"
     rm -rf "$tmp"
     [ -f "$ROOT/Lilu.kext/Contents/Resources/Headers/kern_api.hpp" ] \
-        || die "Lilu.kext 结构异常:缺少 Contents/Resources/Headers/kern_api.hpp"
+        || die "Unexpected Lilu.kext structure: Contents/Resources/Headers/kern_api.hpp is missing"
 }
 
 if [ "$SKIP_DEPS" -eq 1 ]; then
-    warn "已跳过依赖准备"
+    warn "Dependency preparation skipped"
 else
-    # 本地布局:仓库外 ../sdk 下已有预编译依赖时,先建立仓库内软链,
-    # 后面的检查就会命中,不需要联网下载。
+    # Local layout: when prebuilt dependencies already exist outside the repository
+    # under ../sdk, create the in-repository symlinks first so the checks below
+    # succeed without downloading over the network.
     link_local_sdk_dep Lilu.kext
     link_local_sdk_dep VirtualSMC.kext
     prepare_mackernel_sdk
@@ -226,10 +232,10 @@ else
     prepare_virtual_smc
 fi
 
-# -------------------------------------------------------------------- 构建 --
+# --------------------------------------------------------------------- build --
 build_scheme() {
     local scheme="$1"
-    log "构建 $scheme ($CONFIGURATION, ${ARCHS})"
+    log "Building $scheme ($CONFIGURATION, ${ARCHS})"
     mkdir -p "$(dirname "$LOG_FILE")"
     if [ "$VERBOSE" -eq 1 ]; then
         xcodebuild -scheme "$scheme" -jobs 1 "${ARCH_ARGS[@]}" \
@@ -239,7 +245,7 @@ build_scheme() {
         if ! xcodebuild -scheme "$scheme" -jobs 1 "${ARCH_ARGS[@]}" \
                 -configuration "$CONFIGURATION" -derivedDataPath "$DERIVED_DATA" \
                 >"$LOG_FILE" 2>&1; then
-            printf '\033[1;31m[error]\033[0m %s 构建失败,日志尾部:\n' "$scheme" >&2
+            printf '\033[1;31m[error]\033[0m %s failed to build, log tail:\n' "$scheme" >&2
             tail -n 60 "$LOG_FILE" >&2
             exit 1
         fi
@@ -247,53 +253,53 @@ build_scheme() {
 }
 
 if [ "$DO_CLEAN" -eq 1 ]; then
-    log "清理 DerivedData 与输出目录"
+    log "Cleaning DerivedData and output directories"
     rm -rf "$DERIVED_DATA" "$OUT_DIR" "$ZIP_FILE"
 fi
 
-# 顺序要求:APGLaunchHelper 必须先于 AMD Power Gadget 构建,
-# 后者的 CopyFiles 阶段从 BUILT_PRODUCTS_DIR 取 APGLaunchHelper.app
+# Ordering requirement: APGLaunchHelper must be built before AMD Power Gadget,
+# because the latter's CopyFiles phase takes APGLaunchHelper.app from BUILT_PRODUCTS_DIR
 build_scheme "AMDRyzenCPUPowerManagement"
 build_scheme "APGLaunchHelper"
 build_scheme "AMD Power Gadget"
 build_scheme "SMCAMDProcessor"
 
-# -------------------------------------------------------------------- 清理 --
-log "清理中间产物"
+# ------------------------------------------------------------------- cleanup --
+log "Cleaning intermediate products"
 rm -rf "$PRODUCTS_DIR"/*.dSYM "$PRODUCTS_DIR"/*.swiftmodule
-# 只保留内嵌于 AMD Power Gadget.app 的 helper,删除顶层独立副本
+# Keep only the helper embedded in AMD Power Gadget.app, delete the standalone top-level copy
 rm -rf "$PRODUCTS_DIR/APGLaunchHelper.app"
 
-# -------------------------------------------------------------------- 归档 --
-log "归档到 $OUT_DIR"
+# ------------------------------------------------------------------- archive --
+log "Archiving to $OUT_DIR"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
 for product in "AMDRyzenCPUPowerManagement.kext" "SMCAMDProcessor.kext" "AMD Power Gadget.app"; do
-    [ -e "$PRODUCTS_DIR/$product" ] || die "构建产物缺失: $PRODUCTS_DIR/$product"
+    [ -e "$PRODUCTS_DIR/$product" ] || die "Build product missing: $PRODUCTS_DIR/$product"
     ditto "$PRODUCTS_DIR/$product" "$OUT_DIR/$product"
 done
 
-# 内嵌 helper 校验
+# Embedded helper verification
 [ -d "$OUT_DIR/AMD Power Gadget.app/Contents/Library/LoginItems/APGLaunchHelper.app" ] \
-    || die "AMD Power Gadget.app 内未找到 APGLaunchHelper.app"
+    || die "APGLaunchHelper.app was not found inside AMD Power Gadget.app"
 
 if [ "$DO_ZIP" -eq 1 ]; then
-    log "打包 $ZIP_FILE"
+    log "Packaging $ZIP_FILE"
     mkdir -p "$(dirname "$ZIP_FILE")"
     rm -f "$ZIP_FILE"
-    # 在 staging 目录内打包,保证压缩包根目录就是产物本身
+    # Package inside the staging directory so the archive root is the product itself
     ( cd "$OUT_DIR" && zip -r -q -X "$ZIP_FILE" . -x '*.DS_Store' ) \
-        || die "打包失败: $ZIP_FILE"
+        || die "Packaging failed: $ZIP_FILE"
 fi
 
-# -------------------------------------------------------------------- 摘要 --
+# ------------------------------------------------------------------- summary --
 plist_get() {
     /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || echo "N/A"
 }
 
 printf '\n'
-log "产物摘要"
+log "Artifact summary"
 printf '  %s\n' "--------------------------------------------------------------"
 
 for bundle in "AMDRyzenCPUPowerManagement.kext" "SMCAMDProcessor.kext"; do
@@ -303,10 +309,10 @@ for bundle in "AMDRyzenCPUPowerManagement.kext" "SMCAMDProcessor.kext"; do
     printf '  %s\n' "$bundle"
     printf '    CFBundleVersion          : %s\n' "$(plist_get "$plist" CFBundleVersion)"
     printf '    CFBundleShortVersionString: %s\n' "$(plist_get "$plist" CFBundleShortVersionString)"
-    printf '    架构                     : %s\n' "$(lipo -archs "$bin" 2>/dev/null || echo 'N/A')"
-    printf '    签名                     : %s\n' \
+    printf '    Architectures           : %s\n' "$(lipo -archs "$bin" 2>/dev/null || echo 'N/A')"
+    printf '    Signature               : %s\n' \
         "$(codesign -dv "$path" 2>&1 | sed -n 's/^Signature=//p' | head -1)"
-    printf '    依赖                     : %s\n' \
+    printf '    Dependencies            : %s\n' \
         "$(plist_get "$plist" OSBundleLibraries | tr '\n' ' ')"
 done
 
@@ -316,17 +322,17 @@ for app in "AMD Power Gadget.app"; do
     printf '  %s\n' "$app"
     printf '    CFBundleVersion          : %s\n' "$(plist_get "$plist" CFBundleVersion)"
     printf '    CFBundleShortVersionString: %s\n' "$(plist_get "$plist" CFBundleShortVersionString)"
-    printf '    内嵌 helper              : %s\n' \
-        "$([ -d "$path/Contents/Library/LoginItems/APGLaunchHelper.app" ] && echo 'APGLaunchHelper.app (OK)' || echo '缺失')"
+    printf '    Embedded helper         : %s\n' \
+        "$([ -d "$path/Contents/Library/LoginItems/APGLaunchHelper.app" ] && echo 'APGLaunchHelper.app (OK)' || echo 'missing')"
 done
 
 printf '  %s\n' "--------------------------------------------------------------"
 
 if [ "$DO_ZIP" -eq 1 ]; then
-    printf '  压缩包: %s (%s)\n' "$ZIP_FILE" "$(du -h "$ZIP_FILE" | cut -f1 | tr -d ' ')"
-    printf '  内容:\n'
+    printf '  Archive: %s (%s)\n' "$ZIP_FILE" "$(du -h "$ZIP_FILE" | cut -f1 | tr -d ' ')"
+    printf '  Contents:\n'
     unzip -l "$ZIP_FILE" | sed -n '4,$p' | sed 's/^/    /'
 fi
 
 printf '\n'
-log "完成"
+log "Done"

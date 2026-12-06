@@ -23,8 +23,8 @@
 #define MOD_NAME pmARyzen
 #define XNU_MAX_CPU 64
 
-// 0.7.6: pmRyzen_stop() 等待 CPU 离开 idle 状态时的最大迭代次数。
-// 用来保证停止路径一定会收敛（exit_idle 恒返回 true 时旧代码会死循环）。
+// 0.7.6: Maximum number of iterations pmRyzen_stop() waits for CPUs to leave idle state.
+// Used to guarantee that the stop path always converges (the old code would loop forever when exit_idle always returned true).
 #define PMRYZEN_EXIT_IDLE_MAX_SPINS 1000
 
 #define MSR_PSTATE_CTL 0xC0010062
@@ -56,17 +56,17 @@ extern uint32_t pmRyzen_hpcpus;
 extern uint32_t pmRyzen_pstatelimit;
 
 
-// 0.7.6 (T8 / O26): pmRyzen_wrmsr_safe 改为返回 int（1 = 写成功，0 = 失败），
-// 让调用方能检测写入失败。返回类型用 int 而不是 bool —— C 的 _Bool 与
-// C++ 的 bool 在跨语言声明下不是同一个类型，extern "C" 链接时用 int 才
-// 没有 ABI 歧义。
+// 0.7.6 (T8 / O26): pmRyzen_wrmsr_safe now returns int (1 = write succeeded, 0 = failed),
+// so callers can detect a failed write. The return type is int rather than bool — C's _Bool and
+// C++'s bool are not the same type across languages, so using int for the extern "C" linkage
+// avoids any ABI ambiguity.
 extern int pmRyzen_wrmsr_safe(void *, uint32_t, uint64_t);
 extern uint64_t pmRyzen_rdmsr_safe(void *, uint32_t);
 extern pmRyzen_symtable_t pmRyzen_symtable;
 
-// 0.7.6 (T8 / O26): -amdpdbg 调试开关在 PM 侧的镜像。
-// PM 侧（C 文件）拿不到 provider 的 ADDPR(debugEnabled)，由 provider 在
-// start() 里同步过来。PM 侧的日志一律只在它打开时输出。
+// 0.7.6 (T8 / O26): Mirror of the -amdpdbg debug switch on the PM side.
+// The PM side (the C file) cannot reach the provider's ADDPR(debugEnabled); the provider
+// synchronizes it over in start(). PM-side logs are only ever emitted while it is enabled.
 extern int pmRyzen_debug_enabled;
 
 
@@ -100,9 +100,9 @@ typedef struct pmProcessor{
     
 } pmProcessor_t;
 
-// 0.7.6: 返回 false 表示 PM 注册不可用（符号缺失等）—— 调用方必须让
-// start() 失败，不能带着 0 个核继续发布服务（否则用户态会拿 logical/physical
-// 做除法，直接把内核带崩）。
+// 0.7.6: Returning false means PM registration is unavailable (missing symbols, etc.) — the caller
+// must make start() fail and must not go on to publish the service with 0 cores (otherwise userspace
+// would divide by logical/physical and bring the kernel down).
 boolean_t pmRyzen_init(void*);
 void pmRyzen_stop(void);
 void pmRyzen_PState_reset(void);
@@ -116,12 +116,13 @@ int pmRyzen_choose_cpu(int,int,int);
 
 pmProcessor_t* pmRyzen_get_processor(uint32_t);
 
-// 0.7.6: 这三个 helper 会在全核屏障内被调用（AMDRyzenCPUPowerManagement.cpp
-// 的 init 块与常规 tick）。屏障内一旦越界读或解引用空指针，就是整机死锁
-// （NMI 也进不来）。因此这里做完整的边界与空指针检查，失败时返回保守值：
-//   - phys_num 失败 → 0（该核的频率数据落在 0 号槽，良性）
-//   - primary_in_core 失败 → false（该核被跳过采样，良性）
-//   - is_master 失败 → false（master 不刷新 P-state 表，功能降级但不崩）
+// 0.7.6: These three helpers are called inside an all-core barrier (the init block in
+// AMDRyzenCPUPowerManagement.cpp and the regular tick). An out-of-bounds read or a null pointer
+// dereference inside the barrier is a whole-machine deadlock (even NMI cannot get in).
+// Therefore full bounds and null checks are done here, returning conservative values on failure:
+//   - phys_num fails -> 0 (this core's frequency data lands in slot 0, benign)
+//   - primary_in_core fails -> false (this core is skipped during sampling, benign)
+//   - is_master fails -> false (the master does not refresh the P-state table; functionality degrades but does not crash)
 inline x86_lcpu_t *pmRyzen_get_lcpu(uint32_t cpunum){
     if(cpunum >= XNU_MAX_CPU) return NULL;
     return pmRyzen_cpunum_to_lcpu[cpunum];

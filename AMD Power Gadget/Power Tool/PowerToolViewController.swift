@@ -183,10 +183,10 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         let selected = overviewSpeedShift.selectedItem
         guard vaildStateIndexes.indices.contains(selected) else { return }
         ProcessorModel.shared.setPPM(enabled: false)
-        // 在系统日志中记录要设置的speed并带上文字描述
+        // Log the speed to be set to the system log, with a textual description
         print("set speed:", vaildStateIndexes[selected])
         ProcessorModel.shared.setPState(state: vaildStateIndexes[selected])
-        // 输出当前设置的speed
+        // Print the currently set speed
         print("current speed:", ProcessorModel.shared.getPState())
         updateASA()
     }

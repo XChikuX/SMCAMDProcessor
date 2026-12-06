@@ -159,20 +159,20 @@ public:
     uint8_t getPowerControl();
 
     /**
-     *  0.7.6: 统一的用户告警入口。
+     *  0.7.6: Unified entry point for user-facing alerts.
      *
-     *  kunc_alert 在 _KUNCUserNotificationDisplayAlert 解析失败时保持 nullptr，
-     *  而 UserClient 以前是无条件解引用（hasPrivilege() 与 externalMethod()
-     *  各一处）—— 用户态一次调用即可把内核带崩。
+     *  kunc_alert stays nullptr when _KUNCUserNotificationDisplayAlert fails to resolve,
+     *  while UserClient used to dereference it unconditionally (once in hasPrivilege() and
+     *  once in externalMethod()) — a single userspace call would bring the kernel down.
      *
-     *  这里统一判空：
-     *  - 弹窗可用：显示弹窗，response 有效，返回 true；
-     *  - 弹窗不可用：降级为 IOLog，response 置 UINT_MAX，返回 false
-     *    （"没有问到用户" ⇒ 调用方不得把结果当成用户同意）。
+     *  The null check is centralized here:
+     *  - Alert dialog available: display the dialog, response is valid, return true;
+     *  - Alert dialog unavailable: degrade to IOLog, set response to UINT_MAX, return false
+     *    ("the user was never asked" => the caller must not treat the result as user consent).
      *
-     *  0.7.6 (Round 2 F4)：哨兵值是 UINT_MAX 而不是 0 —— 0 是合法的按钮下标
-     *  （CFUserNotification 的 default 按钮），用它当"没问到用户"的哨兵会
-     *  被误读成"用户点了第一个按钮"。
+     *  0.7.6 (Round 2 F4): the sentinel value is UINT_MAX rather than 0 — 0 is a valid button index
+     *  (the default button of CFUserNotification), and using it as the "the user was never asked"
+     *  sentinel would be misread as "the user clicked the first button".
      */
     bool presentAlert(const char *title, const char *body,
                       const char *btn1, const char *btn2, const char *btn3,
@@ -326,16 +326,17 @@ private:
     double pwrTimeUnit = 0;
     double pwrEnergyUnit = 0;
     uint64_t pwrLastTSC = 0;
-    // 0.7.6 (Round 2 P2): RAPL 单位寄存器读不到时（原代码在这里 panic），
-    // 功率测量整体停用，而不是把机器带走。
+    // 0.7.6 (Round 2 P2): When the RAPL unit registers cannot be read (the original code panicked here),
+    // power measurement is disabled entirely rather than taking the whole machine down.
     bool raplValid = false;
-    // 0.7.6 (T8 / O24): 睡眠后 RAPL 计数器可能从 0 重新开始，
-    // 与睡眠前的基线相减会得到巨大的 delta ⇒ 唤醒后第一个功率读数出现
-    // 巨大尖峰。睡眠时置位，唤醒后的第一次采样用它重建基线。
+    // 0.7.6 (T8 / O24): After sleep the RAPL counters may restart from 0, and subtracting that
+    // from the pre-sleep baseline yields a huge delta => the first power reading after wakeup
+    // shows a huge false spike. It is set on sleep, and the first sample after wakeup uses it
+    // to rebuild the baseline.
     bool pwrNeedRebaseline = false;
-    // 0.7.6 (T8 / O12): 双值对照日志的节流时间戳（ns）。
-    // work loop 主定时器最短 50 ms 一跳，逐次打印会把日志刷爆；
-    // 每 30 s 一次足够看出趋势。
+    // 0.7.6 (T8 / O12): Throttle timestamp for the dual-value comparison log (ns).
+    // The work loop's main timer ticks at a minimum of every 50 ms, and printing on every tick
+    // would flood the logs; once every 30 s is enough to see the trend.
     uint64_t lastPowerDiagNs = 0;
     
     uint64_t xnuTSCFreq = 1;

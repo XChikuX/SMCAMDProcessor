@@ -1,346 +1,365 @@
-# AMDRyzenCPUPM 076_PM_PATH_OPTIMIZATION 任务计划
+# AMDRyzenCPUPM 076_PM_PATH_OPTIMIZATION Task Plan
 
-**状态**: 🟡 分析完成（已过 1 轮独立核验并修正），待实施
-> 目标版本: kext **0.7.6** | 当前基线: **0.7.5**（commit `17a0af8`）
-> 对应 fullauto 状态: 待创建（`.omc/fullauto/amdpowermgmt-076-optimization/`）
-> 前序任务: [`AMDRyzenCPUPM REVIEW_FIX`](../Archive/2026-10/AMDPOWERMGMT_REVIEW_FIX_PLAN.md)（已完成）
-> 事故背景: [`AMDRyzenCPUPM SLEEP_RDMSR 根因复盘`](../Archive/2026-08/AMDRyzenCPUPM_SLEEP_RDMSR_ROOTCAUSE.md)
+**Status**: 🟡 Analysis complete (1 round of independent verification applied with corrections), pending implementation
+> Target version: kext **0.7.6** | Current baseline: **0.7.5** (commit `17a0af8`)
+> Corresponding fullauto status: pending creation (`.omc/fullauto/amdpowermgmt-076-optimization/`)
+> Predecessor task: [`AMDRyzenCPUPM REVIEW_FIX`](../Archive/2026-10/AMDPOWERMGMT_REVIEW_FIX_PLAN.md) (completed)
+> Incident background: [`AMDRyzenCPUPM SLEEP_RDMSR root cause retrospective`](../Archive/2026-08/AMDRyzenCPUPM_SLEEP_RDMSR_ROOTCAUSE.md)
 
-## 一句话总结
+## One-Sentence Summary
 
-把 **关中断上下文中的 MSR 访问**（idle 回调 + 全核屏障）从 PM 路径清除，
-把**唤醒恢复**从 PM 回调线程搬到 work loop 单线程串行执行，
-**修掉两处可由用户态触发的内核 panic 路径**（空函数指针 / 未校验符号），
-并修掉 `pmRyzen_stop()` 死循环与功率换算错误。
+Clear **MSR accesses in interrupt-disabled context** (idle callback + all-core barrier) out of the PM path,
+move **wake restore** from the PM callback thread to the work loop for single-threaded serial execution,
+**fix the two kernel panic paths reachable from user space** (null function pointer / unvalidated symbols),
+and fix the `pmRyzen_stop()` infinite loop and the power conversion error.
 
-## 任务目标
+## Task Goals
 
-1. **消除内核 panic 可达路径**（O20/O21）：用户态一次调用即可触发空函数指针调用。
-2. 消除 PM 路径上剩余的「关中断 + 同步 MSR 访问」组合 —— 这正是 2026-08-26
-   ticket spinlock panic 的形状（仓库根因文档已定性）。
-3. 解决仓库已登记的两条 0.7.6 tech debt：`restoreWakeState` 的 MSR 读、
-   以及"崩溃前黑盒期"（无锁 Ring Buffer）。
-4. 修正确定性缺陷（死循环、功率换算、掩码、缓存分歧、越界、引用漂移）。
-5. 不改变用户态 ABI（selector 编号、SleepState 布局、结构体大小）。
+1. **Eliminate reachable kernel panic paths** (O20/O21): a single user-space call can trigger a null function pointer call.
+2. Eliminate the remaining "interrupts disabled + synchronous MSR access" combinations on the PM path — this is exactly the shape of the 2026-08-26 ticket spinlock panic (already characterized by the repo's root cause document).
+3. Resolve the two 0.7.6 tech debts already registered in the repo: the MSR read in `restoreWakeState`, and the "pre-crash black box window" (lock-free Ring Buffer).
+4. Fix deterministic defects (infinite loop, power conversion, masks, cache divergence, out-of-bounds, reference drift).
+5. Do not change the user-space ABI (selector numbers, SleepState layout, struct sizes).
 
 ---
 
-## 一、现状审计（2026-10-29）
+## I. Current-State Audit (2026-10-29)
 
-### 1.1 审计范围与方法
+### 1.1 Audit Scope and Method
 
-| 项 | 内容 |
+| Item | Content |
 |---|---|
-| 审计对象 | `AMDRyzenCPUPowerManagement/`（cpp / hpp / pmAMDRyzen.c / UserClient） |
-| 审计维度 | PM 回调路径、全核屏障路径、idle 回调路径、定时器 tick 路径、用户态写路径 |
-| 判定基准 | 仓库自述根因（`SLEEP_RDMSR_ROOTCAUSE.md`）：**PM 路径不得在关中断上下文同步访问 MSR**；**PM 路径不引入新锁**；**PM 路径不 panic** |
-| 主审 | 两遍自检（逐条以行区间提取复核，含屏障内容物化核对） |
-| 独立核验 | 只读子代理，15 条逐条判定 + 独立复查（Round 1，结论 **PARTIAL**，见 §11） |
+| Audit target | `AMDRyzenCPUPowerManagement/` (cpp / hpp / pmAMDRyzen.c / UserClient) |
+| Audit dimensions | PM callback path, all-core barrier path, idle callback path, timer tick path, user-space write path |
+| Judgement baseline | The repo's self-stated root cause (`SLEEP_RDMSR_ROOTCAUSE.md`): **the PM path must not synchronously access MSRs in interrupt-disabled context**; **the PM path must not introduce new locks**; **the PM path must not panic** |
+| Primary review | Two self-review passes (item-by-item re-check by line ranges, including materializing the barrier contents for verification) |
+| Independent verification | Read-only sub-agent, 15 item-by-item verdicts + independent re-check (Round 1, verdict **PARTIAL**, see §11) |
 
-### 1.2 核心结论（O 系列）
+### 1.2 Core Findings (O Series)
 
-| 编号 | 位置 | 现象 | 严重度 | 主题 |
+| ID | Location | Symptom | Severity | Theme |
 |---|---|---|---|---|
-| O1 | `pmAMDRyzen.c:249,290-296,116-131` + `cpp:564-576` | idle 回调在**关中断**上下文经 `wrmsr_carefully` 写 PStateCtl（仅在 P-state 实际跃迁时触发） | **BLOCKER** | A |
-| O2 | `cpp:231`（屏障 `cpp:201-240`） | 常规 tick 的 `updateInstructionDelta` 在 `mp_rendezvous_no_intrs` **屏障内**读 MSR（每 tick × 每逻辑 CPU；SMT 兄弟核同样执行） | **MAJOR** | A |
-| O3 | `cpp:143,145,154,164`（屏障 `cpp:124-170`） | init 块的**屏障部分**（开机 + 每次唤醒）做 HWCR 读+写、P-state dump（8 次读）、APERF/MPERF 读；dumpPstate 仅 master 执行 ⇒ 其余 15 核关中断空转等待 | **MAJOR** | A |
-| O4 | `cpp:209-216` | HWCR 重试**无次数上限**：永久读失败时每 tick（50–1200 ms）在屏障内读+写一次，永久持续（对比 P-state dump 重试有界） | **MAJOR** | A |
-| O5 | `cpp:218-229` | P-state dump 重试在屏障内做 8 次读（有界 ≤20 次，仅 master） | **MINOR** | A |
-| O6 | `pmAMDRyzen.c:140-144` | `pmRyzen_PState_reset()` 的 `mp_rendezvous_no_intrs` 内经 `set_PState` 写 MSR | **MINOR** | A |
-| O7 | `cpp:954`（屏障 `cpp:967` 在其后） | `restoreWakeState` 在 PM 回调线程同步 `read_msr(kMSR_HWCR)` —— 代码自带 TODO(0.7.6) | **MAJOR** | B |
-| O8 | `cpp:501-535` vs `cpp:288-294` | PM 回调的全核屏障可能与**在途 tick** 的屏障重叠（`mp_rendezvous` 不可重入；`stopWorkLoop()` 只 `disableAllEventSources()`，不等待在途 handler） | **MAJOR** | C |
-| O9 | `cpp:193` | 唤醒后首个 tick 无条件 `PStateCtl = 0`：缓存与硬件分歧 —— selector 9 显示 0、selector 4 显示真实 P-state，**同一 App 内两个接口自相矛盾** | **MINOR** | B |
-| O10 | `cpp:713,758,887` | 三条用户态写路径各自独立 `mp_rendezvous`；调用线程是**用户态 client 线程 / kext start 线程 / PM 线程**，与 work loop 线程的 `mp_rendezvous_no_intrs` 无互斥 | **MAJOR** | C |
-| O11 | `pmAMDRyzen.c:384-390` + `220-224` | `PMRYZEN_IDLE_MWAIT` 未定义 ⇒ `exit_idle` 恒返回 true ⇒ `pmRyzen_stop()` **死循环**（每次迭代发 IPI）。**触发条件受限**：常规 kext 卸载被 `cpp:1048-1051` 的 `KERN_FAILURE` 拒绝，只有 `IOService::stop()` 被调用才进入 | **MAJOR** | D |
-| O12 | `cpp:376-377,823,827-832` | RAPL 换算：① `e *= pwrTimeUnit * 1000` 是无量纲依据的额外因子（LHM 参考实现无此因子）；② 读 MSR 失败返回值被丢弃 → `energyValue=0` → 走回绕分支 → **巨大假值 → 功率尖峰**；③ 回绕公式丢掉当前值 | **MINOR** | E |
-| O13 | `pmAMDRyzen.c:108,111` vs `cpp:867,894,940,977` | DfsId 掩码 `0x1f` 与全仓 `0x3f` 不一致（`pmAMDRyzen.c` 是唯一异类）；DfsId 为 bits 13:8（6 位）。实害有限（P0 的 DfsId 通常 <0x20），但该函数把派生出的 P1 FID **写回** MSR（见 O26） | **MINOR** | E |
-| O14 | `cpp:164-168` + `637-645` | 唤醒后 APERF/MPERF 读失败时**无 else 分支** ⇒ `freqCountersSeeded` 仍为 true、基线仍是睡眠前旧值（陈旧基线未失效）。多数情况被 `cpp:654` 的 `APERF <= lastAPERF` 拦截并重新基线，**不会发布坏值**；仅在睡眠期间计数器继续走（S0ix/DarkWake）才跨越间隙 | **MINOR** | E |
-| O15 | `cpp:45-53` | `init()` 查找 `_wrmsr_carefully` 无限重试 ⇒ 符号缺失时 kext 永不发布；`kextloadAlerts` 每轮自增但**告警只在用户态弹** ⇒ 用户永远看不到；每次重试还重跑 `find_mach_header_addr()` | **MINOR** | E |
-| O16 | `cpp:585-608` / `cpp:43,64` / `cpp:623-632` | 死代码：`updateClockSpeed` 无调用点；`pmRyzen_symtable_ready` 写而不读（`cpp:399-401` 等待循环已注释）；APERF/MPERF 内联汇编先读 APERF 后读 MPERF（与 LHM 相反） | **NIT** | F |
-| O17 | （登记项）`SLEEP_RDMSR_FIX_PLAN.md:28` | `restoreWakeState` 的 MSR 读 —— 仓库已登记为 0.7.6 待办 | **MAJOR** | B |
-| O18 | （登记项）`SLEEP_RDMSR_FIX_PLAN.md:29` | PM 路径无锁化导致"崩溃前黑盒期" ⇒ 需引入无锁 Ring Buffer | **MEDIUM** | G |
-| O19 | `cpp:723-727,778-789` + `UserClient.cpp:187,302` | App 每秒轮询 selector 4/11 ⇒ 每秒 1~2 次用户态 `rdmsr_carefully`（`getPowerControl`/`getCPBState`），可由缓存替代 | **MINOR** | E |
+| O1 | `pmAMDRyzen.c:249,290-296,116-131` + `cpp:564-576` | The idle callback writes PStateCtl via `wrmsr_carefully` in an **interrupts-disabled** context (triggered only on an actual P-state transition) | **BLOCKER** | A |
+| O2 | `cpp:231` (barrier `cpp:201-240`) | The regular tick's `updateInstructionDelta` reads an MSR **inside** the `mp_rendezvous_no_intrs` **barrier** (once per tick × per logical CPU; SMT sibling cores execute it as well) | **MAJOR** | A |
+| O3 | `cpp:143,145,154,164` (barrier `cpp:124-170`) | The init block's **barrier portion** (boot + every wake) does HWCR read+write, P-state dump (8 reads), and APERF/MPERF reads; dumpPstate runs only on the master ⇒ the other 15 cores spin with interrupts disabled while waiting | **MAJOR** | A |
+| O4 | `cpp:209-216` | HWCR retry has **no attempt cap**: on permanent read failure it reads+writes once per tick (50–1200 ms) inside the barrier, forever (in contrast, P-state dump retries are bounded) | **MAJOR** | A |
+| O5 | `cpp:218-229` | P-state dump retry performs 8 reads inside the barrier (bounded ≤20 times, master only) | **MINOR** | A |
+| O6 | `pmAMDRyzen.c:140-144` | `pmRyzen_PState_reset()` writes the MSR via `set_PState` inside `mp_rendezvous_no_intrs` | **MINOR** | A |
+| O7 | `cpp:954` (barrier `cpp:967` comes after it) | `restoreWakeState` synchronously calls `read_msr(kMSR_HWCR)` on the PM callback thread — the code carries its own TODO(0.7.6) | **MAJOR** | B |
+| O8 | `cpp:501-535` vs `cpp:288-294` | The PM callback's all-core barrier may overlap an **in-flight tick** barrier (`mp_rendezvous` is not reentrant; `stopWorkLoop()` only calls `disableAllEventSources()` and does not wait for in-flight handlers) | **MAJOR** | C |
+| O9 | `cpp:193` | The first tick after wake unconditionally sets `PStateCtl = 0`: cache and hardware diverge — selector 9 shows 0 while selector 4 shows the real P-state, so **two interfaces in the same App contradict each other** | **MINOR** | B |
+| O10 | `cpp:713,758,887` | The three user-space write paths each do their own independent `mp_rendezvous`; the calling thread is the **user-space client thread / kext start thread / PM thread**, with no mutual exclusion against the work loop thread's `mp_rendezvous_no_intrs` | **MAJOR** | C |
+| O11 | `pmAMDRyzen.c:384-390` + `220-224` | `PMRYZEN_IDLE_MWAIT` is undefined ⇒ `exit_idle` always returns true ⇒ `pmRyzen_stop()` **infinite loop** (sends an IPI every iteration). **Trigger condition is restricted**: regular kext unload is rejected by `KERN_FAILURE` at `cpp:1048-1051`; only a call to `IOService::stop()` enters it | **MAJOR** | D |
+| O12 | `cpp:376-377,823,827-832` | RAPL conversion: ① `e *= pwrTimeUnit * 1000` is an extra factor with no dimensional justification (the LHM reference implementation has no such factor); ② the MSR read failure return value is discarded → `energyValue=0` → takes the wraparound branch → **huge bogus value → power spike**; ③ the wraparound formula drops the current value | **MINOR** | E |
+| O13 | `pmAMDRyzen.c:108,111` vs `cpp:867,894,940,977` | The DfsId mask `0x1f` is inconsistent with the repo-wide `0x3f` (`pmAMDRyzen.c` is the only outlier); DfsId is bits 13:8 (6 bits). Practical harm is limited (P0's DfsId is usually <0x20), but the function **writes back** the derived P1 FID to the MSR (see O26) | **MINOR** | E |
+| O14 | `cpp:164-168` + `637-645` | When the post-wake APERF/MPERF read fails there is **no else branch** ⇒ `freqCountersSeeded` remains true and the baseline is still the stale pre-sleep value (the stale baseline is not invalidated). In most cases `cpp:654`'s `APERF <= lastAPERF` blocks it and re-baselines, so **no bad values are published**; the gap is only crossed when the counters keep running during sleep (S0ix/DarkWake) | **MINOR** | E |
+| O15 | `cpp:45-53` | `init()` retries the `_wrmsr_carefully` lookup infinitely ⇒ when the symbol is missing the kext is never published; `kextloadAlerts` increments every round but **the warning is only shown in user space** ⇒ the user never sees it; each retry also re-runs `find_mach_header_addr()` | **MINOR** | E |
+| O16 | `cpp:585-608` / `cpp:43,64` / `cpp:623-632` | Dead code: `updateClockSpeed` has no call sites; `pmRyzen_symtable_ready` is written but never read (the wait loop at `cpp:399-401` is commented out); the APERF/MPERF inline assembly reads APERF before MPERF (the opposite of LHM) | **NIT** | F |
+| O17 | (registered item) `SLEEP_RDMSR_FIX_PLAN.md:28` | The MSR read in `restoreWakeState` — already registered in the repo as a 0.7.6 to-do | **MAJOR** | B |
+| O18 | (registered item) `SLEEP_RDMSR_FIX_PLAN.md:29` | Making the PM path lock-free creates a "pre-crash black box window" ⇒ requires a lock-free Ring Buffer | **MEDIUM** | G |
+| O19 | `cpp:723-727,778-789` + `UserClient.cpp:187,302` | The App polls selectors 4/11 every second ⇒ 1~2 user-space `rdmsr_carefully` calls per second (`getPowerControl`/`getCPBState`), which could be replaced by a cache | **MINOR** | E |
 
-### 1.3 独立核验新增发现（O20~O30）
+### 1.3 Additional Findings from Independent Verification (O20~O30)
 
-| 编号 | 位置 | 现象 | 严重度 | 归属子任务 |
+| ID | Location | Symptom | Severity | Owning Subtask |
 |---|---|---|---|---|
-| O20 | `cpp:410-418` + `UserClient.cpp:76,104` | `_KUNCUserNotificationDisplayAlert` 解析失败时 `kunc_alert` 保持 `nullptr`，但 `hasPrivilege()` 与 `externalMethod()` 仍无条件 `(*(fProvider->kunc_alert))(...)` ⇒ **用户态一次调用即可触发内核 panic**（与 `cpp:50` 的 `kextloadAlerts++` 组合时首次调用即 panic） | **HIGH** | T9 |
-| O21 | `cpp:422` + `pmAMDRyzen.c:151,152,155,161,217,222` | 一整批**未校验的符号解引用**：`_tscFreq` / `_pmDispatch` / `_pmUnRegister` / `_i386_cpu_IPI` 缺失即空指针解引用（只有 `_wrmsr_carefully` 被检查） | **HIGH** | T9 |
-| O22 | `cpp:734-762,953-972` | HWCR 是 **per-CPU MSR**，却被"读一个 CPU → 写全部 CPU"广播：其余核 HWCR 的其他位（含 init 块逐 CPU 设置的 bit30，`cpp:144`）被发起核的值覆盖 | **MEDIUM** | T4 |
-| O23 | `cpp:226-227` | **屏障内 IOLog**（`mp_rendezvous_no_intrs` 内的"重试耗尽"日志），直接违反本文件自订规则（`cpp:172-176`）与"PM 路径不 IOLog"铁律 | **MEDIUM** | T3 |
-| O24 | `cpp:820-837` | 睡眠/唤醒**未重置能量基线**（`pwrLastTSC`/`lastUpdateEnergyValue` 保留睡眠前值）；S3 后 RAPL 计数器可能从 0 重启 ⇒ 走回绕分支 ⇒ **唤醒后首个功率读数尖峰**；`cpp:830` 的 `seconds` 无零除保护 | **MEDIUM** | T8 |
-| O25 | `UserClient.cpp:288-289` vs `cpp:193,718-719` | `PStateCtl` **跨线程写竞争**：用户态先在屏障外写成员再 `applyPowerControl(255)`，而 init 块会无条件清零 ⇒ 用户的 P-state 请求可被静默清零；`applyPowerControl` 还让所有核在屏障内并发写同一成员 | **MEDIUM** | T5 |
-| O26 | `pmAMDRyzen.c:106-114` | 开机**静默改写固件 P1 定义**：用裸 `wrmsr64`（绕过 `wrmsr_carefully`）把 `MSR_PSTATE_0+1` 改写为"P0 的 80%"并置 bit63；`cpp:108` 除以 DfsId 无零检查 ⇒ DfsId=0 时浮点除零 ⇒ 垃圾 FID | **MEDIUM** | T8 |
-| O27 | `pmAMDRyzen.c:249,290-296,77-81` | idle 回调**带着关中断返回**（唯一一次 `sti` 在 IO_CSTATE 汇编内且紧跟 `cli`，其后整个尾段含 MSR 写全程关中断）；本构建 `.exitIdle = 0` ⇒ pmCPU **没有 idle 退出回调**，与关中断窗口叠加 ⇒ IPI 在该窗口无法被服务；另 `inw $0xf2` 是**读** SMI 触发端口（触发通常是**写**），所谓 C-state 很可能并未真正进入硬件低功耗态 | **MEDIUM** | T2 |
-| O28 | `pmAMDRyzen.h:24,103-113` + `pmAMDRyzen.c:186` | `pmRyzen_cpunum_to_lcpu[lcpu->cpu_num]` 无上界检查（>64 核越界写）；`pmRyzen_cpu_phys_num/primary_in_core/is_master` 无 NULL 检查，且被屏障内调用 | **LOW** | T9 |
-| O29 | `cpp:946-952` / `ROOTCAUSE.md:206` | **引用漂移**：代码注释指向的 `ROOTCAUSE.md §4 risk #5` 在该文档中不存在；根因文档指向的 `docs/Task/Active/AMDRyzenCPUPM_SLEEP_RDMSR_FIX_PLAN.md` 不存在（实际在 `Archive/2026-08/`） | **LOW** | T9 |
-| O30 | `cpp:335` | `cpuCacheL1_perCore = (cpuid_ecx>>24)+(cpuid_ecx>>24)` ⇒ 复制粘贴错误（应为 `cpuid_ecx>>24` + `cpuid_edx>>24`）⇒ 启动日志 L1 容量错误 | **NIT** | T9 |
-| O31 | `UserClient.cpp`（全部输出型 selector） | **用户态可控的内核堆溢出**：`structureOutputSize` 进入时是用户态给的缓冲区字节数，代码却把它当成"缓冲区有多大"直接写 ⇒ 用户态给更小的缓冲区即越界写内核堆。（Round 2 发现，既有缺陷） | **MAJOR** | T13 |
-| O32 | `cpp:439-441` | **start() 路径上的内核 panic**：`read_msr(kMSR_RAPL_PWR_UNIT)` 失败即 `panic()` ⇒ 违反"PM 路径不 panic"铁律（Round 2 发现，既有缺陷） | **MAJOR** | T9 |
-| O33 | `pmAMDRyzen.c`（`pmRyzen_avgload_pcpu`） | 用户态 selector 6 可达的空指针解引用：拓扑 cpu_num 不连续时命中空洞（Round 2 发现，既有缺陷） | **MINOR** | T9 |
+| O20 | `cpp:410-418` + `UserClient.cpp:76,104` | When `_KUNCUserNotificationDisplayAlert` fails to resolve, `kunc_alert` stays `nullptr`, but `hasPrivilege()` and `externalMethod()` still unconditionally call `(*(fProvider->kunc_alert))(...)` ⇒ **a single user-space call can trigger a kernel panic** (combined with `cpp:50`'s `kextloadAlerts++`, the first call panics) | **HIGH** | T9 |
+| O21 | `cpp:422` + `pmAMDRyzen.c:151,152,155,161,217,222` | A whole batch of **unvalidated symbol dereferences**: `_tscFreq` / `_pmDispatch` / `_pmUnRegister` / `_i386_cpu_IPI` become null pointer dereferences when missing (only `_wrmsr_carefully` is checked) | **HIGH** | T9 |
+| O22 | `cpp:734-762,953-972` | HWCR is a **per-CPU MSR**, yet it is broadcast as "read one CPU → write all CPUs": other cores' HWCR bits (including the per-CPU bit30 set by the init block, `cpp:144`) are overwritten by the originating core's value | **MEDIUM** | T4 |
+| O23 | `cpp:226-227` | **IOLog inside the barrier** (the "retry exhausted" log inside `mp_rendezvous_no_intrs`), directly violating the rule this document sets for itself (`cpp:172-176`) and the "no IOLog on the PM path" iron rule | **MEDIUM** | T3 |
+| O24 | `cpp:820-837` | Sleep/wake **does not reset the energy baseline** (`pwrLastTSC`/`lastUpdateEnergyValue` keep the pre-sleep values); after S3 the RAPL counter may restart from 0 ⇒ takes the wraparound branch ⇒ **the first power reading after wake spikes**; `cpp:830`'s `seconds` has no divide-by-zero protection | **MEDIUM** | T8 |
+| O25 | `UserClient.cpp:288-289` vs `cpp:193,718-719` | `PStateCtl` has a **cross-thread write race**: user space writes the member outside the barrier and then calls `applyPowerControl(255)`, while the init block unconditionally zeroes it ⇒ the user's P-state request can be silently zeroed; `applyPowerControl` also has all cores write the same member concurrently inside the barrier | **MEDIUM** | T5 |
+| O26 | `pmAMDRyzen.c:106-114` | Boot **silently rewrites the firmware P1 definition**: using a bare `wrmsr64` (bypassing `wrmsr_carefully`) it rewrites `MSR_PSTATE_0+1` to "80% of P0" and sets bit63; `cpp:108` divides by DfsId with no zero check ⇒ float divide-by-zero when DfsId=0 ⇒ garbage FID | **MEDIUM** | T8 |
+| O27 | `pmAMDRyzen.c:249,290-296,77-81` | The idle callback **returns with interrupts still disabled** (the only `sti` is inside the IO_CSTATE assembly and immediately followed by `cli`; the entire tail afterwards, including the MSR write, runs with interrupts disabled); in this build `.exitIdle = 0` ⇒ pmCPU **has no idle exit callback**, which compounds the interrupt-disabled window ⇒ IPIs cannot be serviced in that window; also `inw $0xf2` is a **read** of the SMI trigger port (triggering is normally a **write**), so the supposed C-state likely never actually entered a hardware low-power state | **MEDIUM** | T2 |
+| O28 | `pmAMDRyzen.h:24,103-113` + `pmAMDRyzen.c:186` | `pmRyzen_cpunum_to_lcpu[lcpu->cpu_num]` has no upper bound check (out-of-bounds write with >64 cores); `pmRyzen_cpu_phys_num/primary_in_core/is_master` have no NULL checks and are called inside the barrier | **LOW** | T9 |
+| O29 | `cpp:946-952` / `ROOTCAUSE.md:206` | **Reference drift**: the `ROOTCAUSE.md §4 risk #5` referenced by the code comment does not exist in that document; the `docs/Task/Active/AMDRyzenCPUPM_SLEEP_RDMSR_FIX_PLAN.md` referenced by the root cause document does not exist either (it is actually in `Archive/2026-08/`) | **LOW** | T9 |
+| O30 | `cpp:335` | `cpuCacheL1_perCore = (cpuid_ecx>>24)+(cpuid_ecx>>24)` ⇒ copy-paste error (should be `cpuid_ecx>>24` + `cpuid_edx>>24`) ⇒ the boot log reports a wrong L1 cache size | **NIT** | T9 |
+| O31 | `UserClient.cpp` (all output-producing selectors) | **User-space-controllable kernel heap overflow**: on entry `structureOutputSize` is the buffer size in bytes given by user space, yet the code treats it as "how big the buffer is" and writes directly ⇒ a smaller user-space buffer means an out-of-bounds kernel heap write. (Found in Round 2, pre-existing defect) | **MAJOR** | T13 |
+| O32 | `cpp:439-441` | **Kernel panic on the start() path**: `read_msr(kMSR_RAPL_PWR_UNIT)` failure leads straight to `panic()` ⇒ violates the "no panic on the PM path" iron rule (found in Round 2, pre-existing defect) | **MAJOR** | T9 |
+| O33 | `pmAMDRyzen.c` (`pmRyzen_avgload_pcpu`) | Null pointer dereference reachable from user-space selector 6: hit when the topology's cpu_num is non-contiguous and lands in a hole (found in Round 2, pre-existing defect) | **MINOR** | T9 |
 
-### 1.4 主题归并
+### 1.4 Theme Grouping
 
-- **A 关中断上下文中的 MSR I/O** —— O1~O6。0.7.5 的 REVIEW_FIX 只清掉了
-  `writePstate` 与 `restoreWakeState` 两处，**屏障内读 MSR 的形态仍在**：
-  每 tick 每 CPU 一次（O2）、每次唤醒一组（O3）、无界重试一组（O4）、
-  有界重试一组（O5）、P-state reset 一组（O6），以及最危险的
-  **idle 回调内写 MSR**（O1）。
-- **B 唤醒路径** —— O7/O9/O14/O17。
-- **C 全核屏障的并发** —— O8/O10。`mp_rendezvous` 不可重入，屏障有 7 个触发源
-  （tick / init / 用户态写 ×3 / PM 唤醒 / PState_reset），彼此没有互斥。
-- **D kext 停止路径** —— O11。
-- **E 确定性缺陷** —— O12~O15、O19、O24。
-- **F 清理** —— O16、O30。
-- **G 可观测性** —— O18。
-- **H 健壮性（可触发 panic）** —— O20/O21/O28。**优先级最高**：与 PM 时序无关，
-  任何用户态调用都可能直接 panic。
+- **A MSR I/O in interrupt-disabled context** — O1~O6. 0.7.5's REVIEW_FIX only cleared the two cases of `writePstate` and `restoreWakeState`, but **the shape of reading MSRs inside the barrier remains**: once per tick per CPU (O2), one group per wake (O3), one group of unbounded retries (O4), one group of bounded retries (O5), one group for P-state reset (O6), and the most dangerous of all, **writing MSRs inside the idle callback** (O1).
+- **B Wake path** — O7/O9/O14/O17.
+- **C All-core barrier concurrency** — O8/O10. `mp_rendezvous` is not reentrant, and the barrier has 7 trigger sources (tick / init / user-space write ×3 / PM wake / PState_reset), none of which are mutually exclusive.
+- **D kext stop path** — O11.
+- **E Deterministic defects** — O12~O15, O19, O24.
+- **F Cleanup** — O16, O30.
+- **G Observability** — O18.
+- **H Robustness (panic-capable)** — O20/O21/O28. **Highest priority**: independent of PM timing, any user-space call could panic directly.
 
 ---
 
-## 二、问题分析
+## II. Problem Analysis
 
-### 2.1 主题 H：用户态可触发的内核 panic（优先级最高）
+### 2.1 Theme H: User-Space-Triggerable Kernel Panics (Highest Priority)
 
-**O20**：`start()` 里 `_KUNCUserNotificationDisplayAlert` 解析失败时只打了一条告警
-（`cpp:410-418`），`kunc_alert` 保持 `nullptr`（`hpp:263-264`）。而：
+**O20**: In `start()`, when `_KUNCUserNotificationDisplayAlert` fails to resolve, only a warning is logged
+(`cpp:410-418`), and `kunc_alert` stays `nullptr` (`hpp:263-264`). Yet:
 
-- `UserClient.cpp:96-109`：每次 `externalMethod()` 开头，若 `kextloadAlerts != 0`
-  就 `(*(fProvider->kunc_alert))(...)` —— 而 `kextloadAlerts` 恰恰在符号缺失时被
-  反复自增（`cpp:50`）⇒ **首次用户态调用即空指针调用 → panic**。
-- `UserClient.cpp:76`：`hasPrivilege()` 同样无条件解引用 ⇒ selector 15/95/96/97
-  触发。
+- `UserClient.cpp:96-109`: at the start of every `externalMethod()`, if `kextloadAlerts != 0` it calls `(*(fProvider->kunc_alert))(...)` — and `kextloadAlerts` is precisely the counter that gets repeatedly incremented when the symbol is missing (`cpp:50`) ⇒ **the first user-space call is already a null pointer call → panic**.
+- `UserClient.cpp:76`: `hasPrivilege()` likewise dereferences unconditionally ⇒ triggered via selectors 15/95/96/97.
 
-**O21**：符号解析只检查了 `_wrmsr_carefully` 一个，其余全部裸解引用：
+**O21**: Symbol resolution checks only `_wrmsr_carefully`; everything else is dereferenced bare:
 
-| 符号 | 使用点 | 缺失后果 |
+| Symbol | Use site | Consequence when missing |
 |---|---|---|
-| `_tscFreq` | `cpp:422` | `start()` 空指针解引用 → 开机 panic |
-| `_pmDispatch` | `pmAMDRyzen.c:151,161` | 同上 |
-| `_pmUnRegister` | `pmAMDRyzen.c:152,217` | 停止路径空指针调用 |
-| `_i386_cpu_IPI` | `pmAMDRyzen.c:155,222` | 同上 |
+| `_tscFreq` | `cpp:422` | Null pointer dereference in `start()` → boot panic |
+| `_pmDispatch` | `pmAMDRyzen.c:151,161` | Same |
+| `_pmUnRegister` | `pmAMDRyzen.c:152,217` | Null pointer call on the stop path |
+| `_i386_cpu_IPI` | `pmAMDRyzen.c:155,222` | Same |
 
-这两项与 PM 时序无关，是**确定性 panic 路径**，且修复成本极低（加空指针检查 +
-降级），应排在全部 PM 时序优化之前。
+These two are independent of PM timing: they are **deterministic panic paths**, and the fix cost is extremely low (add null checks + degrade), so they should be ordered ahead of all PM timing optimizations.
 
-### 2.2 主题 A：为什么"关中断 + MSR 访问"必须清零
+### 2.2 Theme A: Why "Interrupts Disabled + MSR Access" Must Be Driven to Zero
 
-仓库自己的根因文档（`SLEEP_RDMSR_ROOTCAUSE.md` §真正的根因）已经定性：
-`rdmsr_carefully` 会在当前 CPU 上取 `cpu_data_t::cpu_lock`（preempt/I/O 同步屏障），
-而 PM 框架正在让其他 CPU 拿同一把锁去执行 sleep 序列 —— 于是 ticket spinlock 超时，
-`mp_kdp_enter()` 只收到 1 个 NMI ack，整机硬死锁。
+The repo's own root cause document (`SLEEP_RDMSR_ROOTCAUSE.md` §"The Real Root Cause")
+has already characterized this:
+`rdmsr_carefully` takes `cpu_data_t::cpu_lock` on the current CPU (a preempt/I/O synchronization barrier),
+while the PM framework is having other CPUs take the same lock to execute the sleep sequence — hence the ticket spinlock timeout,
+`mp_kdp_enter()` receiving only 1 NMI ack, and a hard deadlock of the whole machine.
 
-0.7.5 之后代码里**仍然存在**这一组合：
+This combination **still exists** in the code after 0.7.5:
 
 ```
-pmRyzen_machine_idle()                       // cli 关中断
-  └─ set_PState()                            // 仅当 P-state 跃迁时
+pmRyzen_machine_idle()                       // cli, interrupts disabled
+  └─ set_PState()                            // only when a P-state transition occurs
        └─ pmRyzen_wrmsr_safe()
             └─ write_msr()                   // → wrmsr_carefully → cpu_lock   ← O1
 ```
 
-O1 的触发时机最恶劣：**CPU 正在进入 idle、其余核同时在拿 `cpu_lock` 响应
-PM stop/disarm** —— 与 panic 当天的现场结构同构。
+O1 has the worst possible trigger timing: **the CPU is entering idle while the
+other cores are taking `cpu_lock` in response to PM stop/disarm** — structurally
+identical to the scene on the day of the panic.
 
-同理，`mp_rendezvous_no_intrs` 屏障内所有核都关着中断，此时再取 `cpu_lock`
-等于让持锁者无法推进（持锁者需要中断/抢占才能走到释放点）。O3 的形状尤其典型：
-`dumpPstate` **只在 master CPU 执行**，于是 8 次 `rdmsr_carefully` 发生在
-"其余 15 核关中断空转等待"的状态 —— 与 2026-08-26 事故结构一致。
+Likewise, inside an `mp_rendezvous_no_intrs` barrier all cores have interrupts
+disabled, so taking `cpu_lock` there means the lock holder cannot make progress
+(the holder needs interrupts/preemption to reach the release point). O3 is the
+most typical shape: `dumpPstate` **executes only on the master CPU**, so the 8
+`rdmsr_carefully` calls happen in a state where "the other 15 cores spin with
+interrupts disabled while waiting" — the same structure as the 2026-08-26 incident.
 
-**结论**：MSR 访问本身不是问题，"关中断上下文里访问"才是。
-解法不是加锁（项目铁律：PM 路径无锁），而是**改用不带锁的裸 MSR 访问**。
+**Conclusion**: MSR access itself is not the problem; accessing them in an
+interrupt-disabled context is. The solution is not adding locks (project iron
+rule: the PM path is lock-free), but **switching to bare MSR access that takes no lock**.
 
-### 2.3 主题 A 的可行性：仓库内已有先例
+### 2.3 Theme A Feasibility: Precedent Already Exists in the Repo
 
-`cpp:623-632` 的 `calculateEffectiveFrequency()` 已经用内联 `rdmsr` 直接读
-APERF/MPERF（不走 `rdmsr_carefully`），且位于屏障内、每 tick 执行。
-`pmAMDRyzen.c:113` 的 `wrmsr64(MSR_PSTATE_0 + 1, ...)` 也是裸写。
+`calculateEffectiveFrequency()` at `cpp:623-632` already reads APERF/MPERF
+directly with inline `rdmsr` (not via `rdmsr_carefully`), and it sits inside the
+barrier, executing every tick.
+The `wrmsr64(MSR_PSTATE_0 + 1, ...)` at `pmAMDRyzen.c:113` is likewise a bare write.
 
-即：**裸 MSR 访问在本项目已是既成事实且被验证过**。本方案是把这一做法推广到
-其余 MSR 访问点，并补上"MSR 存在性"的安全前提。
+In other words: **bare MSR access is already an established and validated practice
+in this project**. This plan extends that practice to the remaining MSR access
+points and adds the safety premise of "MSR existence".
 
-### 2.4 主题 B：唤醒路径为何要改结构而非只加缓存
+### 2.4 Theme B: Why the Wake Path Needs a Structural Change Rather Than Just a Cache
 
-`restoreWakeState()` 现在在 PM 回调线程上做三件事：读 HWCR（O7）、算快照有效性、
-进一次全核屏障写回。
+`restoreWakeState()` currently does three things on the PM callback thread: reads
+HWCR (O7), computes snapshot validity, and enters one all-core barrier to write back.
 
-- 只做"缓存 HWCR"（O7 的最小修法）能消除屏障外那次读，但**PM 回调线程与工作线程
-  的屏障重叠**（O8）依然存在。
-- 因此本方案建议**把整个恢复动作下沉到 work loop**：PM 回调只置一个"待恢复"标志，
-  唤醒后首个 tick 在**工作线程**内完成恢复。
-  这样所有全核屏障（tick / 用户态写 / 恢复）天然串行于同一线程，
-  O8 与 O10 一并收敛，且 PM 回调变成纯标志置位（最短路径）。
-- 代价：恢复动作延后至多 1 个 tick（当前 50–1200 ms 自适应间隔）。可用唤醒后首个
-  tick 强制短间隔缓解。
+- Only caching HWCR (O7's minimal fix) removes that read outside the barrier, but
+  the **barrier overlap between the PM callback thread and the work thread**
+  (O8) still exists.
+- Therefore this plan proposes **sinking the entire restore action into the work loop**:
+  the PM callback only sets a "restore pending" flag, and the first tick after wake
+  completes the restore **on the work thread**.
+  This way all all-core barriers (tick / user-space write / restore) are naturally
+  serialized on the same thread, O8 and O10 converge together, and the PM callback
+  becomes pure flag-setting (the shortest possible path).
+- Cost: the restore action is deferred by at most 1 tick (the current 50–1200 ms
+  adaptive interval). This can be mitigated by forcing a short interval on the first
+  tick after wake.
 
-### 2.5 主题 C：屏障并发模型
+### 2.5 Theme C: Barrier Concurrency Model
 
-当前全核屏障的触发源与线程：
+Current trigger sources and threads of the all-core barrier:
 
-| 触发源 | 线程 | 入口 |
+| Trigger source | Thread | Entry |
 |---|---|---|
-| tick 采样 | work loop | `cpp:201` `mp_rendezvous_no_intrs` |
-| init 块 | work loop | `cpp:124` `mp_rendezvous_no_intrs` |
-| `writePstate` | 用户态 client 线程 | `cpp:887` `mp_rendezvous` |
-| `applyPowerControl` | 用户态 client 线程 | `cpp:713` `mp_rendezvous` |
-| `setCPBState` | 用户态 client 线程 / kext start 线程 | `cpp:758` `mp_rendezvous` |
-| `restoreWakeState` | PM 回调线程 | `cpp:967` `mp_rendezvous` |
-| `pmRyzen_PState_reset` | 调用者（start / 用户态） | `pmAMDRyzen.c:143` `mp_rendezvous_no_intrs` |
+| tick sampling | work loop | `cpp:201` `mp_rendezvous_no_intrs` |
+| init block | work loop | `cpp:124` `mp_rendezvous_no_intrs` |
+| `writePstate` | user-space client thread | `cpp:887` `mp_rendezvous` |
+| `applyPowerControl` | user-space client thread | `cpp:713` `mp_rendezvous` |
+| `setCPBState` | user-space client thread / kext start thread | `cpp:758` `mp_rendezvous` |
+| `restoreWakeState` | PM callback thread | `cpp:967` `mp_rendezvous` |
+| `pmRyzen_PState_reset` | caller (start / user space) | `pmAMDRyzen.c:143` `mp_rendezvous_no_intrs` |
 
-真正的重叠对：
+The genuinely overlapping pairs:
 
-- (a) **PM 线程 `restoreWakeState` vs 在途 tick 屏障** —— 最危险（O8）；
-- (b) 用户态 client 线程 vs work loop 线程；
-- (c) 两个用户态 client 线程并发。
+- (a) **PM thread `restoreWakeState` vs an in-flight tick barrier** — the most dangerous (O8);
+- (b) user-space client thread vs work loop thread;
+- (c) two user-space client threads concurrently.
 
-### 2.6 主题 E：RAPL 功率换算（含一处已撤销的误判）
+### 2.6 Theme E: RAPL Power Conversion (Including One Retracted Misjudgment)
 
-**已撤销**：初稿曾判定 `cpp:376-377` 的掩码 `& 0x1f` / `& 0xf` 存在截断，
-建议改成 `& 0xff` / `& 0x3f`。**该结论错误，实施前必须撤销** ——
-那套位宽是 **Intel** 的 RAPL 布局；**AMD** 的 `MSRC001_0299` 是：
+**Retracted**: the first draft judged that the masks `& 0x1f` / `& 0xf` at
+`cpp:376-377` truncate, and suggested changing them to `& 0xff` / `& 0x3f`.
+**That conclusion is wrong and must be retracted before implementation** —
+those bit widths are the **Intel** RAPL layout; **AMD**'s `MSRC001_0299` is:
 
-| 字段 | 位域 | 掩码 |
+| Field | Bit range | Mask |
 |---|---|---|
 | PU (Power Unit) | bits 3:0 | `0xf` |
 | ESU (Energy Status Unit) | bits 12:8 | `0x1f` |
 | TU (Time Unit) | bits 19:16 | `0xf` |
 
-三源互证：① 本仓 `hpp:104` 自引的 LibreHardwareMonitor `Amd17Cpu.cs` 注释
-（`// TU [19:16] / ESU [12:8] / PU [3:0]`，`esu = (eax >> 8) & 0x1F`）；
-② AMD E-SMI 文档；③ AMD PPR §14.9。
-⇒ **`cpp:376-377` 的掩码是正确的**（`pwrEnergyUnit` 取 ESU ✓、`pwrTimeUnit` 取 TU ✓）。
+Cross-verified from three sources: ① the LibreHardwareMonitor `Amd17Cpu.cs`
+comment self-cited by this repo at `hpp:104`
+(`// TU [19:16] / ESU [12:8] / PU [3:0]`, `esu = (eax >> 8) & 0x1F`);
+② the AMD E-SMI documentation; ③ AMD PPR §14.9.
+⇒ **The masks at `cpp:376-377` are correct** (`pwrEnergyUnit` takes ESU ✓, `pwrTimeUnit` takes TU ✓).
 
-**真正的问题**（O12）：
+**The real problem** (O12):
 
-1. `cpp:830-831` 的 `e = (pwrEnergyUnit * energyDelta) / seconds` **已经是瓦特**
-   （能量 J ÷ 秒）；
-2. `cpp:832` 又乘 `pwrTimeUnit * 1000` ⇒ 给功率乘一个时间单位，**无量纲依据**。
-   LHM 同段实现为 `energy = energyBaseUnit * pwr; energy /= deltaTime.TotalSeconds;`
-   ——**没有这个因子**。
-   - 量化影响：系数 = `1000 / 2^TU`；TU=10（常见默认）⇒ 恒定少 2.3%；
-     TU=16 ⇒ 少 98.5%。是**系统性缩放误差**，不是随机放大。
-   - ⚠️ 需对照 AMD PPR §14.9 确认 `MSRC001_029B`（TSC-based energy counter）
-     的换算是否真的需要 TU —— 若需要，则应写成**有依据的** TU 修正，
-     而不是 `*1000` 这个魔数。**默认对齐 LHM 实现（去掉该因子）**。
-3. `cpp:823` 丢弃 `read_msr` 返回值 ⇒ 失败时 `energyValue = 0` ⇒ 因
-   `lastUpdateEnergyValue > 0` 而走**回绕分支** ⇒ `energyDelta = UINT32_MAX - last`
-   （巨大）⇒ **功率尖峰**（不是"读数为 0"）。
-4. `cpp:827-828` 回绕公式丢掉当前值；正确写法为无符号自然回绕
-   `(uint32_t)(cur - last)`。LHM 同处为 `(0xffffffff - _lastPwrValue) + totalEnergy`。
-5. O24：`pwrLastTSC`/`lastUpdateEnergyValue` 跨睡眠未重置 ⇒ S3 后计数器从 0 重启
-   ⇒ 唤醒后首个读数尖峰；`cpp:830` 的 `seconds` 无零除保护。
+1. `e = (pwrEnergyUnit * energyDelta) / seconds` at `cpp:830-831` is **already in watts**
+   (energy J ÷ seconds);
+2. `cpp:832` then multiplies by `pwrTimeUnit * 1000` ⇒ multiplying a power by a time
+   unit, **with no dimensional justification**.
+   The LHM implementation of the same section is
+   `energy = energyBaseUnit * pwr; energy /= deltaTime.TotalSeconds;`
+   — **without this factor**.
+   - Quantified impact: coefficient = `1000 / 2^TU`; TU=10 (common default) ⇒
+     constantly 2.3% low; TU=16 ⇒ 98.5% low. This is a **systematic scaling error**,
+     not random amplification.
+   - ⚠️ Cross-check against AMD PPR §14.9 to confirm whether the conversion of
+     `MSRC001_029B` (TSC-based energy counter) really needs TU — if it does, it should
+     be written as a **justified** TU correction rather than the `*1000` magic number.
+     **Default to aligning with the LHM implementation (drop the factor)**.
+3. `cpp:823` discards the `read_msr` return value ⇒ on failure `energyValue = 0` ⇒
+   because `lastUpdateEnergyValue > 0` it takes the **wraparound branch** ⇒
+   `energyDelta = UINT32_MAX - last` (huge) ⇒ **power spike** (not "a reading of 0").
+4. The wraparound formula at `cpp:827-828` drops the current value; the correct form
+   is unsigned natural wraparound `(uint32_t)(cur - last)`. LHM has
+   `(0xffffffff - _lastPwrValue) + totalEnergy` in the same place.
+5. O24: `pwrLastTSC`/`lastUpdateEnergyValue` are not reset across sleep ⇒ after S3
+   the counter restarts from 0 ⇒ the first reading after wake spikes; `cpp:830`'s
+   `seconds` has no divide-by-zero protection.
 
-### 2.7 主题 E：`pmRyzen_init_PState()` 的掩码与副作用
+### 2.7 Theme E: Masks and Side Effects in `pmRyzen_init_PState()`
 
 ```c
 // pmAMDRyzen.c:108
-float p0spd = (p0 & 0xff) / ((p0 >> 8) & 0x1f) * 200.0F;   // 0x1f（DfsId 应为 6 位）
-// cpp:867（dumpPstate）、cpp:894/940/977（其余全部路径）
+float p0spd = (p0 & 0xff) / ((p0 >> 8) & 0x1f) * 200.0F;   // 0x1f (DfsId should be 6 bits)
+// cpp:867 (dumpPstate), cpp:894/940/977 (all other paths)
 int curCpuDfsId = (int)((eax >> 8) & 0x3f);                 // 0x3f
 ```
 
-DfsId 是 bits 13:8（6 位），`pmAMDRyzen.c` 是全仓唯一异类。实害有限
-（P0 的 DfsId 实际通常 <0x20），**真正值得处理的是它的副作用**（O26）：
-该函数把派生出的 P1 FID **写回** `MSR_PSTATE_0+1`（`pmAMDRyzen.c:113`，裸
-`wrmsr64` 绕过 `wrmsr_carefully`，并置 bit63）⇒ 开机静默改写固件 P1 定义；
-且 `cpp:108` 除以 DfsId 无零检查。
+DfsId is bits 13:8 (6 bits), and `pmAMDRyzen.c` is the only outlier in the whole repo.
+Practical harm is limited (P0's DfsId is usually actually <0x20); **what is really
+worth handling is its side effect** (O26): the function **writes back** the derived
+P1 FID to `MSR_PSTATE_0+1` (`pmAMDRyzen.c:113`, bare `wrmsr64` bypassing
+`wrmsr_carefully`, with bit63 set) ⇒ silently rewrites the firmware's P1 definition
+at boot; and `cpp:108` divides by DfsId with no zero check.
 
-### 2.8 主题 D：`pmRyzen_stop()` 死循环
+### 2.8 Theme D: The `pmRyzen_stop()` Infinite Loop
 
-编译宏为 `PMRYZEN_IDLE_IO_CSTATE`（`project.pbxproj:867,915`），**未定义**
-`PMRYZEN_IDLE_MWAIT`。于是 `pmRyzen_exit_idle()` 走 `#else` 分支：
+The compile macro is `PMRYZEN_IDLE_IO_CSTATE` (`project.pbxproj:867,915`), and
+`PMRYZEN_IDLE_MWAIT` is **not defined**. Therefore `pmRyzen_exit_idle()` takes the
+`#else` branch:
 
 ```c
 #else
     target->arm_flag = 1;
-    return true;          // ← 恒为 true
+    return true;          // ← always true
 #endif
 ```
 
-而 `pmRyzen_stop()`：
+while `pmRyzen_stop()`:
 
 ```c
-while(pmRyzen_exit_idle(pmRyzen_cpunum_to_lcpu[i])){   // ← 永不退出
+while(pmRyzen_exit_idle(pmRyzen_cpunum_to_lcpu[i])){   // ← never exits
     (*pmRyzen_cpu_IPI)(i);
 }
 ```
 
-⇒ 死循环 + 无限发 IPI。**触发条件受限**：常规 kext 卸载被 `cpp:1048-1051` 的
-`KERN_FAILURE` 拒绝，只有 `IOService::stop()` 被调用才进入 —— 因此是
-"潜伏缺陷"而非日常故障。
+⇒ infinite loop + unlimited IPIs. **The trigger condition is restricted**: regular
+kext unload is rejected with `KERN_FAILURE` at `cpp:1048-1051`; only a call to
+`IOService::stop()` enters it — hence this is a "latent defect" rather than a
+day-to-day failure.
 
-### 2.9 主题 G：崩溃前黑盒期
+### 2.9 Theme G: The Pre-Crash Black Box Window
 
-0.7.4/0.7.5 把 PM 路径上的 `IOLog` 与 panic 全部移除（正确），代价是
-**崩溃前没有任何现场信息**。仓库 tech debt #2 要求引入无锁 Ring Buffer：
-PM 线程单生产者写入关键事件快照，崩溃重启后由用户态或 kext 导出读取，
-且**不得在 PM 路径引入锁、不得 IOLog**。
+0.7.4/0.7.5 removed all `IOLog` and panics from the PM path (correct), at the cost
+of **having no on-site information before a crash**. Repo tech debt #2 requires
+introducing a lock-free Ring Buffer: the PM thread, as single producer, writes
+snapshots of key events; after a crash and reboot they are read back by user space
+or exported by the kext, and **no lock may be introduced on the PM path, and no
+IOLog either**.
 
 ---
 
-## 三、子任务列表
+## III. Subtask List
 
-| # | 子任务 | 对应问题 | 依赖 | 状态 |
+| # | Subtask | Corresponding issues | Depends on | Status |
 |---|---|---|---|---|
-| T0 | 核实 XNU `rdmsr_carefully`/`wrmsr_carefully` 是否取 `cpu_lock`；核实 AMD PPR §14.9 的 RAPL 换算是否需要 TU | 前置事实 | — | 🟡 RAPL 位域已核实（三源互证）；XNU 源码本机不可达，仍待核实 |
-| T1 | 新增裸 MSR 访问原语 + 启动期存在性探测 | 前提 | T0 | ⬜ |
-| T2 | idle 路径裸访问（O1/O6）+ **中断状态契约**（O27） | O1/O6/O27 | T1 | ⬜ |
-| T3 | 屏障内采集裸访问（O2~O5）+ **IOLog 外移**（O23） | O2~O5/O23 | T1 | 🟡 **O23 已完成**（屏障内只置标志，屏障外打印）；O2~O5 待 T1 |
-| T4 | HWCR 缓存化（O7/O17）+ **广播语义决策**（O22） | O7/O17/O22 | T0 | ⬜ |
-| T5 | 唤醒恢复下沉 work loop（O8）+ `PStateCtl` 一致性与竞态（O9/O25）+ 频率种子失效（O14） | O8/O9/O25/O14 | T4 | ⬜ |
-| T6 | 全核屏障串行化（O10） | O10 | T5 | ⬜ |
-| T7 | `pmRyzen_stop()` 死循环修复（O11） | O11 | — | ✅ **已完成**（2026-10-29） |
-| T8 | RAPL 换算修正（O12/O24）+ DfsId 掩码与 P1 改写策略（O13/O26） | O12/O13/O24/O26 | T0 | ✅ **已完成**（2026-10-29，Q1=b / Q2=a；对外功率值不变，双值对照见 §5.2） |
-| T9 | **符号校验与空指针防护**（O20/O21）+ 有界重试（O15）+ 越界/NULL（O28/O33）+ 清理与引用漂移（O16/O29/O30）+ panic 降级（O32） | O15~O16/O20/O21/O28/O29~O30/O32/O33 | — | ✅ **已完成**（2026-10-29，Round 2 后补 F1/F2/F3/F7/F9） |
-| T10 | 无锁 Ring Buffer（O18） | O18 | — | ⬜ |
-| T11 | 用户态读路径去 MSR 化（O19） | O19 | T4 | ⬜ |
-| T13 | **用户态输出缓冲区长度校验**（O31）—— 全部输出型 selector 加 `checkOutputSize()`；selector 92 补 NUL 结束符 | O31 | — | ✅ **已完成**（2026-10-29，Round 2 后追加） |
-| T12 | 版本号 0.7.5 → 0.7.6、编译、循环审核、部署、72h 现场验证 | 全部 | T1~T11,T13 | 🟡 版本号与编译已完成；部署与现场验证待用户执行 |
+| T0 | Verify whether XNU `rdmsr_carefully`/`wrmsr_carefully` takes `cpu_lock`; verify whether the RAPL conversion in AMD PPR §14.9 needs TU | Prerequisite facts | — | 🟡 RAPL bit fields verified (three-source cross-check); XNU source is not reachable on this machine, still to be verified |
+| T1 | Add bare MSR access primitives + boot-time existence probing | Prerequisite | T0 | ⬜ |
+| T2 | Bare access on the idle path (O1/O6) + **interrupt-state contract** (O27) | O1/O6/O27 | T1 | ⬜ |
+| T3 | Bare access for in-barrier sampling (O2~O5) + **moving IOLog out** (O23) | O2~O5/O23 | T1 | 🟡 **O23 done** (only a flag is set inside the barrier, printed outside); O2~O5 await T1 |
+| T4 | HWCR caching (O7/O17) + **broadcast semantics decision** (O22) | O7/O17/O22 | T0 | ⬜ |
+| T5 | Sink wake restore into the work loop (O8) + `PStateCtl` consistency and race (O9/O25) + frequency seed invalidation (O14) | O8/O9/O25/O14 | T4 | ⬜ |
+| T6 | Serialize the all-core barrier (O10) | O10 | T5 | ⬜ |
+| T7 | Fix the `pmRyzen_stop()` infinite loop (O11) | O11 | — | ✅ **Done** (2026-10-29) |
+| T8 | Fix the RAPL conversion (O12/O24) + DfsId mask and P1 rewrite policy (O13/O26) | O12/O13/O24/O26 | T0 | ✅ **Done** (2026-10-29, Q1=b / Q2=a; the externally visible power value is unchanged, dual-value comparison in §5.2) |
+| T9 | **Symbol validation and null-pointer protection** (O20/O21) + bounded retries (O15) + out-of-bounds/NULL (O28/O33) + cleanup and reference drift (O16/O29/O30) + panic degradation (O32) | O15~O16/O20/O21/O28/O29~O30/O32/O33 | — | ✅ **Done** (2026-10-29, F1/F2/F3/F7/F9 added after Round 2) |
+| T10 | Lock-free Ring Buffer (O18) | O18 | — | ⬜ |
+| T11 | Remove MSR access from user-space read paths (O19) | O19 | T4 | ⬜ |
+| T13 | **User-space output buffer length validation** (O31) — add `checkOutputSize()` to all output-producing selectors; add a NUL terminator to selector 92 | O31 | — | ✅ **Done** (2026-10-29, appended after Round 2) |
+| T12 | Version bump 0.7.5 → 0.7.6, build, iterative review, deployment, 72h on-site validation | All | T1~T11,T13 | 🟡 Version bump and build done; deployment and on-site validation await user action |
 
-> **第一批（2026-10-29）范围**：T9 + T7 + O4 + O23。
-> 这批全部是"确定性缺陷修复"，不依赖 T0 的核实结论，也不改变 PM 时序语义，
-> 因此可以独立发货、独立现场验证。
-> 规格与决策记录见 `.omc/fullauto/amdpowermgmt-076-optimization/spec.md`。
+> **First batch (2026-10-29) scope**: T9 + T7 + O4 + O23.
+> All of these are "deterministic defect fixes"; they do not depend on T0's
+> verification conclusions and do not change PM timing semantics, so they can be
+> shipped and validated on site independently.
+> The specification and decision records are in
+> `.omc/fullauto/amdpowermgmt-076-optimization/spec.md`.
 >
-> **第一批的 Round 3 收尾（2026-10-29）**：M1（扇区索引族越界 / `strlen(NULL)`，
-> 6 个文件）、M2（`pmRyzen_cpus[]` 索引钳位）、M3（`pmRyzen_init_PState()`
-> 整数除零）、m1/m2（注释与实现一致）已全部修完；m3（坏拓扑分支会留下
-> 无 dispatch 的系统）**接受残留**，理由见 §十。三项必修都属"用户态可触发的
-> 内核 panic"类，与本批"用户态不可再触发内核 panic"的验收口径直接冲突，
-> 不修完不能提交。
+> **First-batch Round 3 wrap-up (2026-10-29)**: M1 (fan index family out-of-bounds /
+> `strlen(NULL)`, 6 files), M2 (`pmRyzen_cpus[]` index clamping), M3
+> (`pmRyzen_init_PState()` integer division by zero), and m1/m2 (comments consistent
+> with the implementation) are all fixed; m3 (a bad-topology branch leaves the system
+> without a dispatch) is **accepted as residual**, rationale in §X. All three
+> mandatory fixes belong to the "user-space-triggerable kernel panic" class and
+> directly conflict with this batch's acceptance criterion of "user space can no
+> longer trigger a kernel panic", so none of them may be committed before being fixed.
 
-**实施顺序**：见 §九。
+**Implementation order**: see §IX.
 
 ---
 
-## 四、改动设计
+## IV. Change Design
 
-### T0 前置事实核实
+### T0 Prerequisite Fact Verification
 
-1. XNU 的 `rdmsr_carefully` / `wrmsr_carefully` 实现是否取 `cpu_lock`
-   （仓库根因文档如此断言，需对照 `osfmk/i386/rtf.c` / `locore.s` 原文确认）。
-   - 若确认取锁 ⇒ T1~T3 成立（改用裸访问可彻底规避）；
-   - 若确认不取锁 ⇒ 主题 A 降级为"缩短关中断窗口"类优化，
-     但 **O1（idle 回调内写 MSR）仍然必须改**（裸写零成本，MSR 存在性由探测兜底）。
-   - 无论结论如何，**O2~O6 的改动都是纯收益**（去掉屏障内不必要的
-     `rdmsr_carefully` 调用，行为等价）。
-2. AMD PPR §14.9：`MSRC001_029B` 的换算是否需要 TU 修正 ⇒ 决定 T8.1 是否
-   保留某个 TU 因子（默认对齐 LHM：去掉 `*1000`）。
+1. Whether the XNU `rdmsr_carefully` / `wrmsr_carefully` implementations take `cpu_lock`
+   (the repo's root cause document asserts this; it must be confirmed against the
+   original `osfmk/i386/rtf.c` / `locore.s` source).
+   - If taking the lock is confirmed ⇒ T1~T3 hold (switching to bare access avoids it entirely);
+   - If not taking the lock is confirmed ⇒ Theme A is downgraded to a "shorten the
+     interrupt-disabled window" style optimization, but **O1 (writing MSRs inside the
+     idle callback) must still be changed** (bare writes cost nothing, and MSR
+     existence is covered by the probe).
+   - Regardless of the conclusion, **the O2~O6 changes are pure gains** (removing
+     unnecessary `rdmsr_carefully` calls inside the barrier, behaviour-equivalent).
+2. AMD PPR §14.9: whether the conversion of `MSRC001_029B` needs a TU correction ⇒
+   decides whether T8.1 keeps any TU factor (default: align with LHM, drop `*1000`).
 
-### T1 裸 MSR 访问原语
+### T1 Bare MSR Access Primitives
 
-在 `AMDRyzenCPUPowerManagement.hpp/cpp` 新增：
+Add to `AMDRyzenCPUPowerManagement.hpp/cpp`:
 
 ```c
-// 裸 MSR 访问：不取 cpu_lock，不做存在性检查。
-// 仅可用于"在本机型上必然存在"的 MSR（17h/19h 必备寄存器）。
+// Bare MSR access: does not take cpu_lock, performs no existence check.
+// Only usable for MSRs that "necessarily exist on this machine" (17h/19h mandatory registers).
 static inline bool msr_read_raw(uint32_t addr, uint64_t *value);
 static inline bool msr_write_raw(uint32_t addr, uint64_t value);
 ```
 
-配套新增**启动期存在性探测表**：在 `start()` 中（中断已开启、无屏障）用
-`rdmsr_carefully` 逐个探测将被裸访问的 MSR：
+Accompanied by a **boot-time existence probe table**: in `start()` (interrupts already
+enabled, no barrier) use `rdmsr_carefully` to probe each MSR that will be accessed bare:
 
 - `kMSR_PSTATE_CTL` (0xC0010062)
 - `kMSR_HWCR` (0xC0010015)
@@ -348,844 +367,1034 @@ static inline bool msr_write_raw(uint32_t addr, uint64_t value);
 - `kMSR_PERF_IRPC` (0xC00000E9)
 - `kMSR_APERF` (0xE8) / `kMSR_MPERF` (0xE7)
 
-探测结果存入 `msrAvailable[]` 标志位；**任一裸访问点在使用前检查对应标志**，
-不可用则退回原 `read_msr/write_msr` 路径（保持行为可预期，不引入新的失败模式）。
+Probe results are stored in the `msrAvailable[]` flag bits; **every bare access site
+checks the corresponding flag before use**, and falls back to the original
+`read_msr/write_msr` path when unavailable (keeping behaviour predictable, without
+introducing new failure modes).
 
-> 设计约束：不新增锁；探测只在启动期做一次；探测失败走降级而非 panic。
+> Design constraints: no new locks; probing is done only once at boot; probe failure
+> degrades rather than panics.
 
-### T2 idle 路径裸访问 + 中断状态契约（O1/O6/O27）
+### T2 Bare Access on the Idle Path + Interrupt-State Contract (O1/O6/O27)
 
-1. `pmAMDRyzen.c` 新增 `pmRyzen_wrmsr_raw()`，内部直接 `wrmsr64`（与
-   `pmAMDRyzen.c:113` 现有裸写一致）。
-2. `set_PState()` 改调 `pmRyzen_wrmsr_raw()`；`pmRyzen_PState_reset()`（O6）
-   随之脱离 `wrmsr_carefully`。
-3. 保留 `write_msr()`（carefully）供启动期与用户态路径使用。
-4. **中断状态契约（O27）**：明确 idle 回调的"进入时中断关 / 返回前恢复"契约。
-   - 现状：入口 `cli` → IO_CSTATE 汇编内 `sti; inw; cli` → 尾段（含 MSR 写）全程关中断
-     → 返回给 XNU 时仍是关中断状态。
-   - 目标：**所有 MSR 写与状态判定完成后、返回前恢复中断**（`sti`），
-     避免 PM 框架的 IPI 在该窗口无法被服务（本构建 `.exitIdle = 0`，
-     无 idle 退出回调兜底）。
-   - 另需核实 `inw $0xf2` 的语义：读 SMI 触发端口通常不能真正进入 C-state，
-     若确认无效则应改用 `outw` 或改走 `PMRYZEN_IDLE_MWAIT` 分支。
-     **列为 T0 的第三项核实**（会改变 idle 行为，须谨慎评估）。
-5. 保留 `write_msr()`（carefully）供启动期与用户态路径使用。
+1. Add `pmRyzen_wrmsr_raw()` to `pmAMDRyzen.c`, calling `wrmsr64` directly
+   (consistent with the existing bare write at `pmAMDRyzen.c:113`).
+2. `set_PState()` switches to calling `pmRyzen_wrmsr_raw()`; `pmRyzen_PState_reset()`
+   (O6) thereby leaves `wrmsr_carefully`.
+3. Keep `write_msr()` (carefully) for the boot-time and user-space paths.
+4. **Interrupt-state contract (O27)**: make explicit the idle callback's "interrupts
+   disabled on entry / restored before return" contract.
+   - Current: entry `cli` → `sti; inw; cli` inside the IO_CSTATE assembly → the tail
+     section (including the MSR write) runs with interrupts disabled throughout
+     → still in the interrupts-disabled state when returning to XNU.
+   - Goal: **restore interrupts (`sti`) after all MSR writes and state decisions are
+     complete, before returning**, so that the PM framework's IPIs are not
+     unserviceable in that window (in this build `.exitIdle = 0`, so there is no idle
+     exit callback as a backstop).
+   - Also verify the semantics of `inw $0xf2`: reading the SMI trigger port usually
+     cannot truly enter a C-state; if confirmed ineffective, switch to `outw` or take
+     the `PMRYZEN_IDLE_MWAIT` branch.
+     **Listed as the third verification item of T0** (it changes idle behaviour and
+     must be evaluated carefully).
+5. Keep `write_msr()` (carefully) for the boot-time and user-space paths.
 
-### T3 屏障内采集裸访问 + IOLog 外移（O2~O5/O23）
+### T3 Bare Access for In-Barrier Sampling + Moving IOLog Out (O2~O5/O23)
 
-| 位置 | 访问 | 改法 |
+| Location | Access | Change |
 |---|---|---|
-| `cpp:231` `updateInstructionDelta` | `read_msr(kMSR_PERF_IRPC)` | 改 `msr_read_raw`（仍需每 CPU 各自读，故留在屏障内） |
-| `cpp:143-148` HWCR 初始化 | `read_msr` + `write_msr(kMSR_HWCR)` | 改裸访问（探测已确认存在） |
-| `cpp:164` APERF/MPERF 播种 | `read_msr` ×2 | 改裸访问（与 `cpp:623` 既有裸读一致） |
-| `cpp:211-214` HWCR 重试 | `read_msr` + `write_msr` | 改裸访问 **+ 加次数上限**（O4：当前无界） |
-| `cpp:154` / `cpp:225` P-state dump | `dumpPstate()`（8 次读） | 移出屏障（见下） |
-| `cpp:226-227` 重试耗尽日志 | `IOLog` | **移出屏障**（O23）：与 `cpp:177-190` 的做法一致 —— 屏障内只置标志，屏障外打印 |
+| `cpp:231` `updateInstructionDelta` | `read_msr(kMSR_PERF_IRPC)` | Switch to `msr_read_raw` (each CPU still has to read its own, so it stays inside the barrier) |
+| `cpp:143-148` HWCR initialization | `read_msr` + `write_msr(kMSR_HWCR)` | Switch to bare access (existence already confirmed by the probe) |
+| `cpp:164` APERF/MPERF seeding | `read_msr` ×2 | Switch to bare access (consistent with the existing bare read at `cpp:623`) |
+| `cpp:211-214` HWCR retry | `read_msr` + `write_msr` | Switch to bare access **+ add an attempt cap** (O4: currently unbounded) |
+| `cpp:154` / `cpp:225` P-state dump | `dumpPstate()` (8 reads) | Move out of the barrier (see below) |
+| `cpp:226-227` retry-exhausted log | `IOLog` | **Move out of the barrier** (O23): consistent with the approach at `cpp:177-190` — only a flag is set inside the barrier, printed outside |
 
-**P-state dump 的特殊处理**：`dumpPstate()` 只在 master CPU 上执行，
-其 MSR 值全 package 一致（既有假设 D2），因此**不需要在屏障内**。
-改法：与 `writePstate()`（`cpp:905-914`）已有的做法一致 —— 在屏障内只置标志，
-**在调用线程（work loop）上、屏障外**完成 dump。
+**Special handling of the P-state dump**: `dumpPstate()` executes only on the master
+CPU, and its MSR values are identical across the whole package (existing assumption
+D2), so it **does not need to be inside the barrier**.
+Change: consistent with what `writePstate()` (`cpp:905-914`) already does — only set a
+flag inside the barrier, and **complete the dump on the calling thread (work loop),
+outside the barrier**.
 
-### T4 HWCR 缓存化 + 广播语义决策（O7/O17/O22）
+### T4 HWCR Caching + Broadcast Semantics Decision (O7/O17/O22)
 
-新增成员：
+New members:
 
 ```c
 uint64_t hwcrCache = 0;
 bool     hwcrCacheValid = false;
 ```
 
-刷新点（三处，均在中断已开启、无屏障的上下文）：
+Refresh points (three, all in contexts with interrupts enabled and no barrier):
 
-1. `start()`：读一次 HWCR 并缓存；
-2. `setCPBState()`：成功写全核后，用**实际写入的值**刷新缓存；
-3. init 块：HWCR 初始化写入成功后刷新（bit 30 置位会影响后续 CpbDis 判断，
-   必须同步到缓存）。
+1. `start()`: read HWCR once and cache it;
+2. `setCPBState()`: after a successful all-core write, refresh the cache with the
+   **value actually written**;
+3. init block: refresh after a successful HWCR initialization write (setting bit 30
+   affects subsequent CpbDis decisions, so it must be synced into the cache).
 
-`restoreWakeState()`：改为**只读缓存**，按 `sleepState.cpb` 改写缓存副本的
-CpbDis 位（bit 25），再在全核屏障内写回。缓存无效时跳过 CPB 恢复
-（沿用现有"读失败则跳过"的降级语义）。
+`restoreWakeState()`: change to **read the cache only**, rewrite the CpbDis bit
+(bit 25) of the cached copy according to `sleepState.cpb`, then write it back inside
+the all-core barrier. Skip the CPB restore when the cache is invalid
+(following the existing "skip on read failure" degradation semantics).
 
-**广播语义决策（O22）**：HWCR 是 per-CPU MSR。现有 `setCPBState()` 是
-"读调用 CPU 的值 → 写全部 CPU"，会覆盖其他核 HWCR 的其他位（含 init 块
-逐 CPU 设置的 bit30）。两个选项：
+**Broadcast semantics decision (O22)**: HWCR is a per-CPU MSR. The existing
+`setCPBState()` is "read the calling CPU's value → write all CPUs", which overwrites
+other cores' HWCR bits (including the per-CPU bit30 set by the init block). Two options:
 
-- (a) 保持现状（读一个写全核），但**只广播 CpbDis 位**（bit 25），
-  其余位用各 CPU 自己的值 —— 需要在屏障内逐 CPU 读一次 HWCR 再写，
-  成本是"屏障内一次裸读"（可接受：裸读无锁）；
-- (b) 明确接受"以发起 CPU 的 HWCR 为准"，并写进注释与文档。
+- (a) Keep the current behaviour (read one, write all) but **broadcast only the CpbDis
+  bit** (bit 25), using each CPU's own value for the remaining bits — this requires
+  reading HWCR once per CPU inside the barrier and then writing, whose cost is "one
+  bare read inside the barrier" (acceptable: bare reads take no lock);
+- (b) Explicitly accept "the originating CPU's HWCR wins" and document it in the
+  comments and docs.
 
-推荐 **(a)**：裸读无锁，代价可控，且消除 per-CPU 寄存器被跨核覆盖的隐患。
+Recommended: **(a)** — bare reads take no lock, the cost is controllable, and it
+eliminates the hazard of a per-CPU register being overwritten across cores.
 
-### T5 唤醒恢复下沉到 work loop（O8/O9/O25/O14）
+### T5 Sink Wake Restore into the Work Loop (O8/O9/O25/O14)
 
-- 新增 `bool wakeRestorePending = false;`。
-- `setPowerState(1)`：**不再直接调 `restoreWakeState()`**，只置
-  `wakeRestorePending = true` 并 `resumeWorkLoop()`。
-- work loop tick 开头检查该标志：在**工作线程**上执行恢复
-  （HWCR 用缓存 → 无 MSR 读；P-state 写回仍需一次全核屏障，但此时
-  与 tick 的屏障同线程 ⇒ 串行，无重叠）。
-- **`PStateCtl` 一致性（O9）**：区分"首次开机初始化"与"唤醒后重初始化"：
-  - 首次开机：保持现状（`PStateCtl = 0`，P0）；
-  - 唤醒后：**不再把缓存清零**，而是把缓存中的当前选择重新写回 MSR，
-    保证缓存与硬件一致（用户态 selector 9 显示正确）。
-- **竞态修复（O25）**：`applyPowerControl()` 目前让所有核在屏障内并发写
-  成员 `PStateCtl` / `sleepState.PStateCtl`。改为：
-  - 在**屏障外、调用线程**先算好目标值，写入成员；
-  - 屏障内只写 MSR（只读成员，不写）。
-- **频率种子（O14）**：唤醒后若 APERF/MPERF 读取失败，把
-  `freqCountersSeeded[physical]` 置回 false，使下一 tick 重新播种。
+- Add `bool wakeRestorePending = false;`.
+- `setPowerState(1)`: **no longer calls `restoreWakeState()` directly**, it only sets
+  `wakeRestorePending = true` and calls `resumeWorkLoop()`.
+- The work loop tick checks this flag at its start and performs the restore **on the
+  work thread** (HWCR uses the cache → no MSR read; the P-state write-back still
+  needs one all-core barrier, but at that point it is on the same thread as the tick's
+  barrier ⇒ serialized, no overlap).
+- **`PStateCtl` consistency (O9)**: distinguish "first-boot initialization" from
+  "post-wake re-initialization":
+  - First boot: keep the current behaviour (`PStateCtl = 0`, P0);
+  - After wake: **no longer zero the cache**, instead write the cache's current
+    selection back to the MSR, keeping cache and hardware consistent (so user-space
+    selector 9 shows the correct value).
+- **Race fix (O25)**: `applyPowerControl()` currently has all cores write the members
+  `PStateCtl` / `sleepState.PStateCtl` concurrently inside the barrier. Change to:
+  - compute the target value **outside the barrier, on the calling thread**, and
+    write it into the member;
+  - inside the barrier only write the MSR (read the member, never write it).
+- **Frequency seed (O14)**: if the post-wake APERF/MPERF read fails, set
+  `freqCountersSeeded[physical]` back to false so the next tick re-seeds.
 
-> 风险：恢复延后最多 1 个 tick。若现场验证显示 P-state 生效延迟可感知，
-> 可改为"PM 回调置标志 + 立即触发一次短间隔 timer"。
+> Risk: the restore is deferred by at most 1 tick. If on-site validation shows that
+> the P-state takes effect with a perceptible delay, it can be changed to "PM callback
+> sets the flag + immediately triggers one short-interval timer".
 
-### T6 全核屏障串行化（O10）
+### T6 Serialize the All-Core Barrier (O10)
 
-把三条用户态写路径（`writePstate` / `applyPowerControl` / `setCPBState`）
-与 work loop tick 的屏障收敛到**同一个互斥域**：
+Bring the three user-space write paths (`writePstate` / `applyPowerControl` /
+`setCPBState`) and the work loop tick's barrier into **the same mutual-exclusion domain**:
 
-- **推荐方案（a）**：provider 持有**一个** `IOCommandGate`，三条用户态写路径
-  在 gate 内执行全核屏障；work loop tick 也**在同一个 gate 内**执行它的屏障。
-  - 保持**同步语义**：用户态调用返回时写入已完成、回读即见新值
-    （`ProcessorModel.swift:453-454` 的回读刷新依赖这一点）。
-  - gate 由用户线程与 work loop 线程获取，**PM 回调线程永不获取**
-    （T5 之后 PM 路径已无屏障）⇒ 不违反"PM 路径无锁"铁律。
-- **备选方案（b）**：统一派发到 work loop 线程执行。
-  - 结构最简单，但**破坏"返回即可见"语义** ⇒ 需同步改造 App 的回读逻辑，
-    本轮不采用。
+- **Recommended option (a)**: the provider holds **one** `IOCommandGate`; the three
+  user-space write paths run their all-core barrier inside the gate; the work loop tick
+  also runs its barrier **inside the same gate**.
+  - This preserves the **synchronous semantics**: when the user-space call returns, the
+    write is complete and the read-back sees the new value
+    (the read-back refresh in `ProcessorModel.swift:453-454` depends on this).
+  - The gate is taken by the user thread and the work loop thread; the **PM callback
+    thread never takes it** (after T5 the PM path has no barrier) ⇒ does not violate
+    the "lock-free PM path" iron rule.
+- **Alternative option (b)**: uniformly dispatch to the work loop thread.
+  - Simplest structure, but **breaks the "visible on return" semantics** ⇒ would
+    require correspondingly reworking the App's read-back logic; not adopted this round.
 
-验收：并发调用 `setPState` 与 `setCPB`（以及 tick 采样）时无 panic、无 assert，
-且全核屏障任意时刻至多一个在途。
+Acceptance: concurrent calls to `setPState` and `setCPB` (as well as tick sampling)
+produce no panic and no assert, and at most one all-core barrier is in flight at any
+moment.
 
-### T7 `pmRyzen_stop()` 死循环修复（O11）
+### T7 Fix the `pmRyzen_stop()` Infinite Loop (O11)
 
-`pmRyzen_exit_idle()` 在非 MWAIT 分支下不再恒返回 true：按 `cpu_awake`
-标志判断（该字段已存在且在 `pmRyzen_machine_idle()` 中维护），
-并在 `pmRyzen_stop()` 的循环里加入**最大迭代次数**兜底，
-避免任何情况下无限循环。
+`pmRyzen_exit_idle()` no longer always returns true in the non-MWAIT branch: it judges
+by the `cpu_awake` flag (the field already exists and is maintained in
+`pmRyzen_machine_idle()`), and a **maximum iteration count** is added as a fallback in
+the `pmRyzen_stop()` loop, avoiding an infinite loop under any circumstances.
 
-### T8 RAPL 换算 + DfsId/P1 策略（O12/O13/O24/O26）
+### T8 RAPL Conversion + DfsId/P1 Policy (O12/O13/O24/O26)
 
-> **实施口径（2026-10-29，Q1=b / Q2=a）**：见 §八。RAPL 的系统性缩放
-> **这一轮不切换对外值**（双值对照一周后再单独提交切换）；P1 改写**保留**，
-> 但加保护。
+> **Implementation stance (2026-10-29, Q1=b / Q2=a)**: see §VIII. The systematic
+> RAPL scaling is **not switched to the new external value this round** (the switch
+> happens in a separate commit after a week of dual-value comparison); the P1 rewrite
+> is **kept**, but protected.
 
-1. **RAPL 单位（O12）**：
-   - ❌ **不修改** `cpp:376-377` 的位掩码（AMD 布局 ESU 12:8 / TU 19:16，现有代码正确）。
-   - 删除 `e *= pwrTimeUnit * 1000;`（无量纲依据），或按 T0 的 PPR 核实结论
-     替换为**有依据的** TU 修正（默认对齐 LHM：直接去掉）。
-   - `read_msr(kMSR_PKG_ENERGY_STAT, ...)` **检查返回值**，失败则跳过本次采样
-     （保持上一次 `uniPackageEnergy`）。
-   - 回绕：`uint32_t energyDelta = (uint32_t)(energyValue - lastUpdateEnergyValue);`
-     （无符号自然回绕）。
-   - ⚠️ 该项会**改变用户态可见的功率数值**。需与 App 侧显示一起验收
-     （`ViewController.swift:131` 直接按瓦特输出），并与用户核对新读数合理性。
-   - **实施结果（Q1=b）**：修正值与旧值**同时**算出来，**对外仍然给旧值**
-     （`uniPackageEnergy = eLegacy`，且乘法括号位置与旧代码严格一致以保证
-     逐位相同）；修正值只在 `-amdpdbg` 下每 30 s 打印一次，双值对照一周后
-     再用单独一次提交切换。
-     - **逐位等价性已用独立程序验证**（把新旧两个公式各自编译成独立函数，
-       在 AMD 典型单位 TU=0xA / ESU=0x0D 下扫描近百万组样本）：
-       **非回绕区间 8638 个样本位级完全相同（0 处差异）**；
-       差异**只**出现在 32 位回绕区 —— 正是 O12③ 要修的地方
-       （旧公式丢掉 `1 + energyValue`）。实测双值比值
-       `corrected/legacy = 1.024000`（= 2^TU / 1000，TU=0xA），
-       即修正后的读数比现在高约 2.4%。
-2. **能量基线（O24）**：睡眠/唤醒时重置 `pwrLastTSC` / `lastUpdateEnergyValue`；
-   `seconds` 计算加零除保护。
-   - **实施结果**：睡眠路径（`setPowerState()` 的 powerStateOrdinal == 0 分支）
-     只置一个 `pwrNeedRebaseline` 标志 —— 该路径必须保持**无锁、且不读任何 MSR**
-     （0.7.5 的既有铁律）。唤醒后第一次采样消费该标志：只把基线对齐到
-     当前值，**不产出功率读数**（保留睡眠前的上一次读数）。
-3. **DfsId 掩码（O13）**：`pmAMDRyzen.c:108,111` 改 `& 0x3f`，与全仓一致。
-   - **实施结果**：已改。同时把 P0 的 Fid 也显式取出（`p0fid`）并加值域保护
-     （Fid == 0 或 DfsId == 0 都放弃改写）。
-4. **P1 改写策略（O26）**：`pmRyzen_init_PState()` 在开机时改写固件
-   `MSR_PSTATE_0+1`。需要一次显式决策：
-   - (a) 保留但加零除保护 + bit63 语义核实（BKDG / LHM 注释
-     `PstateEn[63], 1 == enabled`）+ 改用 `write_msr`（可失败可检测）而非裸 `wrmsr64`；
-   - (b) 去掉该改写，完全使用固件提供的 P-state 表。
-   - 推荐 (a)：保留既有行为但让它可检测、可回退。
-   - **实施结果（Q2=a）**：保留改写 + 三重保护 ——
-     ① `pmRyzen_wrmsr_safe()`（走 provider 的 `write_msr`，可失败可检测）
-     取代裸 `wrmsr64`；② DfsId/Fid 的零值与 8 位值域保护；
-     ③ 改写前后的值在 `-amdpdbg` 下打印（新增 `pmRyzen_debug_enabled`
-     全局作为 `-amdpdbg` 开关在 PM 侧的镜像，由 provider 在 `start()` 里
-     `pmRyzen_init()` **之前**同步）。
+1. **RAPL units (O12)**:
+   - ❌ **Do not modify** the bit masks at `cpp:376-377` (AMD layout ESU 12:8 /
+     TU 19:16 — the existing code is correct).
+   - Remove `e *= pwrTimeUnit * 1000;` (no dimensional justification), or replace it
+     with a **justified** TU correction per T0's PPR verification conclusion
+     (default: align with LHM, drop it outright).
+   - **Check the return value** of `read_msr(kMSR_PKG_ENERGY_STAT, ...)`; on failure
+     skip this sample (keeping the previous `uniPackageEnergy`).
+   - Wraparound: `uint32_t energyDelta = (uint32_t)(energyValue - lastUpdateEnergyValue);`
+     (unsigned natural wraparound).
+   - ⚠️ This item **changes the power values visible in user space**. It must be
+     accepted together with the App-side display (`ViewController.swift:131` outputs
+     watts directly), and the new readings' plausibility must be checked with the user.
+   - **Implementation result (Q1=b)**: the corrected value and the old value are
+     **computed simultaneously**, and **the old value is still what is returned
+     externally** (`uniPackageEnergy = eLegacy`, with the multiplication's parenthesis
+     position strictly identical to the old code to guarantee bit-for-bit equality);
+     the corrected value is only printed every 30 s under `-amdpdbg`, and switched over
+     in a separate commit after a week of dual-value comparison.
+     - **Bit-for-bit equivalence has been verified with an independent program**
+       (compiling the old and new formulas into separate functions and scanning nearly
+       a million samples at typical AMD units TU=0xA / ESU=0x0D):
+       **in the non-wraparound range all 8638 samples are bit-identical (0
+       differences)**; differences appear **only** in the 32-bit wraparound region —
+       exactly the place O12③ is meant to fix (the old formula drops
+       `1 + energyValue`). The measured dual-value ratio is
+       `corrected/legacy = 1.024000` (= 2^TU / 1000, TU=0xA), i.e. the corrected
+       reading is about 2.4% higher than the current one.
+2. **Energy baseline (O24)**: reset `pwrLastTSC` / `lastUpdateEnergyValue` on
+   sleep/wake; add divide-by-zero protection to the `seconds` computation.
+   - **Implementation result**: the sleep path (the `powerStateOrdinal == 0` branch of
+     `setPowerState()`) only sets one `pwrNeedRebaseline` flag — that path must remain
+     **lock-free and must not read any MSR** (an existing iron rule since 0.7.5). The
+     first sample after wake consumes the flag: it only aligns the baseline to the
+     current value and **produces no power reading** (the last reading from before
+     sleep is kept).
+3. **DfsId mask (O13)**: `pmAMDRyzen.c:108,111` changed to `& 0x3f`, consistent with
+   the whole repo.
+   - **Implementation result**: changed. P0's Fid is also now extracted explicitly
+     (`p0fid`) with range protection added
+     (a Fid == 0 or DfsId == 0 gives up the rewrite).
+4. **P1 rewrite policy (O26)**: `pmRyzen_init_PState()` rewrites the firmware's
+   `MSR_PSTATE_0+1` at boot. An explicit decision is required:
+   - (a) keep it but add divide-by-zero protection + verify the bit63 semantics
+     (BKDG / LHM comment `PstateEn[63], 1 == enabled`) + switch to `write_msr`
+     (failure-detectable) instead of the bare `wrmsr64`;
+   - (b) remove the rewrite and use the firmware-provided P-state table entirely.
+   - Recommended (a): keep the existing behaviour but make it detectable and
+     reversible.
+   - **Implementation result (Q2=a)**: the rewrite is kept with triple protection —
+     ① `pmRyzen_wrmsr_safe()` (going through the provider's `write_msr`,
+     failure-detectable) replaces the bare `wrmsr64`; ② zero-value and 8-bit range
+     protection for DfsId/Fid;
+     ③ the before/after values are printed under `-amdpdbg` (the new global
+     `pmRyzen_debug_enabled` acts as the PM-side mirror of the `-amdpdbg` switch, and
+     the provider synchronizes it in `start()` **before** `pmRyzen_init()`).
 
-### T9 符号校验、防护与清理（O15/O16/O20/O21/O28/O29/O30）
+### T9 Symbol Validation, Protection and Cleanup (O15/O16/O20/O21/O28/O29/O30)
 
-1. **空指针防护（O20，最高优先）**：
-   - `hasPrivilege()` 与 `externalMethod()` 中的 `(*(fProvider->kunc_alert))(...)`
-     统一改为**先判空**：为 null 时走无弹窗的降级路径
-     （`kunc_alert` 不可用 ⇒ `hasPrivilege()` 直接返回 false 或按"仅一次授权"处理；
-     `kextloadAlerts` 告警改为 `IOLog`）。
-   - 建议在 provider 侧提供统一入口 `void alertUser(const char *fmt, ...)`
-     封装判空，避免各处散落。
-2. **符号校验（O21）**：`start()` 中对 `_tscFreq` / `_pmDispatch` / `_pmUnRegister` /
-   `_i386_cpu_IPI` 全部判空；缺失 ⇒ 走降级路径（禁用依赖该符号的功能）
-   或 `start()` 返回 false，**绝不空指针解引用**。
-   - `pmRyzen_init()`（`pmAMDRyzen.c:151-161`）同样需要判空。
-3. **有界重试（O15）**：`init()` 的符号查找重试加**次数上限**（如 50 次 × 2 s = 100 s），
-   超限后降级：`wrmsr_carefully` 留空 → `write_msr()` 走既有 `wrmsr64` 兜底路径
-   （`cpp:571-575` 已有此分支），并 `IOLog` 告警，**不无限期挂起启动**。
-   - 同时：告警不能再只依赖用户态弹窗（O20 修复后弹窗不可用）⇒ 加 `IOLog`。
-4. **越界与 NULL（O28）**：`pmRyzen_cpunum_to_lcpu[lcpu->cpu_num]` 加 `cpu_num < XNU_MAX_CPU`
-   检查；`pmRyzen_cpu_phys_num/primary_in_core/is_master` 加 NULL 检查
-   （它们在屏障内被调用，NULL 会在屏障里 panic ⇒ 整机死锁）。
-5. **清理（O16/O30）**：删除 `updateClockSpeed()`（无调用点）与
-   `pmRyzen_symtable_ready`（写而不读）；修正 `cpp:335` 的 L1 复制粘贴错误。
-   APERF/MPERF 读取顺序：**LHM 的参考顺序是 MPERF 先、APERF 后**
-   （`Amd17Cpu.cs` 的 `ReadPerformanceCounter`）；本项目 `cpp:623-632` 相反。
-   仅影响几次指令的偏差，**列为 NIT**：可改为与 LHM 一致，或加注释说明偏差可忽略。
-6. **引用漂移（O29）**：修正 `cpp:946-952` 指向的不存在的
-   `ROOTCAUSE.md §4 risk #5`；修正根因文档里指向 `docs/Task/Active/AMDRyzenCPUPM_SLEEP_RDMSR_FIX_PLAN.md`
-   的失效链接（实际在 `Archive/2026-08/`）。
+1. **Null-pointer protection (O20, highest priority)**:
+   - Change `(*(fProvider->kunc_alert))(...)` in `hasPrivilege()` and
+     `externalMethod()` to **check for null first**: when null, take the
+     no-dialog degradation path
+     (`kunc_alert` unavailable ⇒ `hasPrivilege()` returns false directly or is
+     handled as "authorize only once"; the `kextloadAlerts` warning becomes `IOLog`).
+   - It is recommended to provide a unified entry point on the provider side,
+     `void alertUser(const char *fmt, ...)`, that encapsulates the null check, to
+     avoid scattering it around.
+2. **Symbol validation (O21)**: null-check `_tscFreq` / `_pmDispatch` /
+   `_pmUnRegister` / `_i386_cpu_IPI` all in `start()`; when missing ⇒ take the
+   degradation path (disable the feature that depends on that symbol) or have
+   `start()` return false, **never dereference a null pointer**.
+   - `pmRyzen_init()` (`pmAMDRyzen.c:151-161`) likewise needs null checks.
+3. **Bounded retries (O15)**: add an **attempt cap** to the symbol lookup retry in
+   `init()` (e.g. 50 attempts × 2 s = 100 s); after exceeding it, degrade:
+   `wrmsr_carefully` is left empty ⇒ `write_msr()` takes the existing `wrmsr64`
+   fallback path (`cpp:571-575` already has this branch), and an `IOLog` warning is
+   emitted, **without hanging the boot indefinitely**.
+   - Also: the warning can no longer depend solely on a user-space dialog (after the
+     O20 fix the dialog is unavailable) ⇒ add `IOLog`.
+4. **Out-of-bounds and NULL (O28)**: add a `cpu_num < XNU_MAX_CPU` check to
+   `pmRyzen_cpunum_to_lcpu[lcpu->cpu_num]`; add NULL checks to
+   `pmRyzen_cpu_phys_num/primary_in_core/is_master` (they are called inside the
+   barrier, and a NULL there panics inside the barrier ⇒ whole-machine deadlock).
+5. **Cleanup (O16/O30)**: delete `updateClockSpeed()` (no call sites) and
+   `pmRyzen_symtable_ready` (written but never read); fix the L1 copy-paste error at
+   `cpp:335`.
+   APERF/MPERF read order: **LHM's reference order is MPERF first, then APERF**
+   (`ReadPerformanceCounter` in `Amd17Cpu.cs`); this project's `cpp:623-632` is the
+   opposite. It only affects a difference of a few instructions, so it is **listed as
+   a NIT**: either align it with LHM, or add a comment explaining that the deviation
+   is negligible.
+6. **Reference drift (O29)**: fix the reference at `cpp:946-952` to the non-existent
+   `ROOTCAUSE.md §4 risk #5`; fix the broken link in the root cause document that
+   points to `docs/Task/Active/AMDRyzenCPUPM_SLEEP_RDMSR_FIX_PLAN.md` (it is actually
+   in `Archive/2026-08/`).
 
-### T10 无锁 Ring Buffer（O18）
+### T10 Lock-Free Ring Buffer (O18)
 
-- 单生产者（PM 线程 / work loop）/ 单消费者（用户态或 kext 导出）的无锁环形缓冲，
-  容量 256 条，条目为定长快照（时间戳、事件类型、PStateCtl、cpb、
-  pstateDumpPending、HWCR 关键位、屏障进入/退出计数）。
-- PM 路径**只写内存，不加锁、不 IOLog**。
-- 导出方式：UserClient 新增一个只读 selector（追加编号，不改动既有编号），
-  或 kext 启动后由用户态工具读取。
+- A lock-free ring buffer with a single producer (PM thread / work loop) and a single
+  consumer (user space or kext export), capacity 256 entries, each entry being a
+  fixed-length snapshot (timestamp, event type, PStateCtl, cpb, pstateDumpPending,
+  key HWCR bits, barrier enter/exit counters).
+- The PM path **only writes memory, no locks and no IOLog**.
+- Export method: add one read-only selector to the UserClient (appending a number,
+  without changing existing ones), or have a user-space tool read it after the kext
+  starts.
 
-### T11 用户态读路径去 MSR 化（O19）
+### T11 Remove MSR Access from User-Space Read Paths (O19)
 
-- `getPowerControl()` 改为返回缓存的 `PStateCtl`（kext 侧本就知道当前选择），
-  去掉每次轮询的 `read_msr(kMSR_PSTATE_CTL)`；
-- `getCPBState()` 改为返回 `hwcrCache` 派生的 CpbDis 位（与 T4 的缓存配套），
-  去掉 `read_msr(kMSR_HWCR)`；
-- 语义变化：返回的是**期望/已知状态**而非瞬时硬件读数。
-  需在 UserClient 注释与 App 侧说明；App 展示不变。
+- `getPowerControl()` returns the cached `PStateCtl` instead (the kext side already
+  knows the current selection), removing the `read_msr(kMSR_PSTATE_CTL)` on every poll;
+- `getCPBState()` returns the CpbDis bit derived from `hwcrCache` (paired with T4's
+  cache), removing `read_msr(kMSR_HWCR)`;
+- Semantic change: what is returned is the **expected/known state** rather than an
+  instantaneous hardware reading.
+  This must be documented in the UserClient comments and on the App side; the App
+  display stays unchanged.
 
 ---
 
-## 五、预期效果和验收标准
+## V. Expected Effects and Acceptance Criteria
 
-### 功能与性能
+### Functionality and Performance
 
-- 目标：**用户态不可再触发内核 panic**（O20/O21 修复后，
-  `kunc_alert` / 各符号缺失均走降级路径）。
-- 目标：PM 路径上「关中断上下文中的 `rdmsr_carefully`/`wrmsr_carefully`」
-  调用次数归零（grep 自检 + `-amdpdbg` 日志计数交叉验证）。
-- 目标：唤醒路径（PM 回调线程）不再执行任何 MSR 读。
-- 目标：全核屏障在任意时刻至多一个在途（单线程串行）。
-- 目标：idle 回调返回前中断状态与 XNU 契约一致（O27）。
-- 目标：`pmRyzen_stop()` 可在有限时间内返回。
-- 目标：功率读数与真实功耗一致（±10%），无回绕/唤醒尖峰。
-- 目标：唤醒后用户态显示的 P-state 与硬件实际选择一致（selector 9 与 4 不再矛盾）。
+- Goal: **user space can no longer trigger a kernel panic** (after the O20/O21 fixes,
+  a missing `kunc_alert` or any other symbol takes the degradation path).
+- Goal: the number of `rdmsr_carefully`/`wrmsr_carefully` calls in an
+  interrupt-disabled context on the PM path drops to zero (cross-verified by a grep
+  self-check + `-amdpdbg` log counters).
+- Goal: the wake path (PM callback thread) no longer performs any MSR read.
+- Goal: at most one all-core barrier is in flight at any moment (single-threaded
+  serialization).
+- Goal: the interrupt state before the idle callback returns matches the XNU contract
+  (O27).
+- Goal: `pmRyzen_stop()` returns within a finite time.
+- Goal: power readings match real consumption (±10%), with no wraparound/wake spikes.
+- Goal: the P-state shown in user space after wake matches the actual hardware
+  selection (selectors 9 and 4 no longer contradict each other).
 
-### 验收项
+### Acceptance Items
 
-1. `xcodebuild -scheme AMDRyzenCPUPowerManagement -configuration Release build` 通过。
-2. grep 自检：`mp_rendezvous*` 块内不再出现 `read_msr` / `write_msr` / `IOLog`
-   （例外：显式注释说明并经审核批准的项）。
-3. 循环审核（并发只读子代理，≥2 轮）无 MAJOR/BLOCKER。
-4. 用户态 ABI 无变化（selector 编号、SleepState 布局、结构体大小），
-   新增能力只能追加新 selector。
-5. 现场 72 小时运行验证（参照 0.7.5 验收窗口），覆盖：
-   常规睡眠/唤醒、DarkWake 风暴、App 改 P-state、CPB 开关、
-   **kext 停止路径**（`IOService::stop()` 可达路径）。
+1. `xcodebuild -scheme AMDRyzenCPUPowerManagement -configuration Release build` passes.
+2. grep self-check: no more `read_msr` / `write_msr` / `IOLog` inside `mp_rendezvous*`
+   blocks (except items explicitly documented in comments and approved by review).
+3. Iterative review (concurrent read-only sub-agents, ≥2 rounds) finds no
+   MAJOR/BLOCKER.
+4. No change to the user-space ABI (selector numbers, SleepState layout, struct sizes);
+   new capabilities may only append new selectors.
+5. 72 hours of on-site runtime validation (referring to the 0.7.5 acceptance window),
+   covering: regular sleep/wake, DarkWake storms, App-driven P-state changes, CPB
+   toggling, and the **kext stop path** (the reachable `IOService::stop()` path).
 
-### 5.1 部署与现场验证（第一批）
+### 5.1 Deployment and On-Site Validation (First Batch)
 
-产物：`build/AMDRyzenCPUPowerManagement-0.7.6.kext.zip`
-（二进制 UUID `7755F97A-99F5-338B-AD6E-7A7DEE1697BD`，保留符号表，可直接 atos）。
+Artifact: `build/AMDRyzenCPUPowerManagement-0.7.6.kext.zip`
+(binary UUID `7755F97A-99F5-338B-AD6E-7A7DEE1697BD`, symbol table retained, usable
+directly with atos).
 
-> **版本号单一来源（2026-10-29 合并上游后）**：本仓库已引入
-> `AMDRYZEN_KEXT_VERSION`（project 级 build setting，Debug/Release 各一处）
-> 作为 kext 版本的唯一来源，`CFBundleVersion` / `CFBundleShortVersionString` /
-> `MODULE_VERSION` 全部由它派生；App 侧从自己的 Info.plist 读
-> `LatestKnownAMDRyzenCPUPowerManagementVersion`（同一个 build setting 注入），
-> Swift 里只保留硬编码回退值。
-> ⇒ **下次升版本只改 `AMDRYZEN_KEXT_VERSION` 一处**，不需要再改
-> `project.pbxproj` 的 4 个版本号，也不需要改 Swift。
-> 本轮 0.7.6 的升版就是按这套机制做的（`AMDRYZEN_KEXT_VERSION = 0.7.6`）。
+> **Single source of truth for the version number (after merging upstream on
+> 2026-10-29)**: this repo has introduced `AMDRYZEN_KEXT_VERSION` (a project-level
+> build setting, one place each for Debug/Release) as the sole source of the kext
+> version; `CFBundleVersion` / `CFBundleShortVersionString` / `MODULE_VERSION` are all
+> derived from it; the App side reads
+> `LatestKnownAMDRyzenCPUPowerManagementVersion` from its own Info.plist (injected by
+> the same build setting), and Swift keeps only a hard-coded fallback value.
+> ⇒ **Next time the version is bumped, only `AMDRYZEN_KEXT_VERSION` needs to be
+> changed** — there is no need to touch the 4 version numbers in `project.pbxproj`,
+> and no need to change Swift.
+> This round's 0.7.6 bump was done with exactly that mechanism
+> (`AMDRYZEN_KEXT_VERSION = 0.7.6`).
 >
-> **打包路径的差异**：仓库另有 `Scripts/build.sh`（上游新增，本地/CI 统一入口，
-> 产出 `build/Release.zip`，含三个产物）。它会准备依赖（初始化
-> MacKernelSDK 子模块、下载 Lilu、克隆 VirtualSMC）。本机用的是仓库外的
-> `../sdk` 布局（Lilu.kext / VirtualSMC.kext 是 gitignored 的相对软链，
-> 指向 `../sdk/`），链接一旦丢失，脚本就会落到联网下载分支并因
-> GitHub API 不可达而直接失败。
-> ⇒ 已修（提交 `fda899b`）：脚本新增 `link_local_sdk_dep()`，发现
-> `../sdk/Lilu.kext` / `../sdk/VirtualSMC.kext` 存在而仓库内链接缺失时，
-> 自动建立同名相对软链；`prepare_virtual_smc()` 额外接受预编译 kext 布局。
-> **本机现在可以正常跑 `./Scripts/build.sh --clean`（exit 0）**，不再需要
-> 手工 `xcodebuild` + zip。CI 没有 `../sdk`，行为与之前完全一致。
+> **Difference in packaging paths**: the repo also has `Scripts/build.sh` (added
+> upstream, the unified entry point for local/CI, producing `build/Release.zip` with
+> three artifacts). It prepares dependencies (initializing the MacKernelSDK
+> submodule, downloading Lilu, cloning VirtualSMC). This machine uses the `../sdk`
+> layout outside the repo (Lilu.kext / VirtualSMC.kext are gitignored relative
+> symlinks pointing at `../sdk/`); once those links are lost, the script falls into
+> the networked-download branch and fails outright because the GitHub API is
+> unreachable.
+> ⇒ Fixed (commit `fda899b`): the script adds `link_local_sdk_dep()`, which creates
+> the same-named relative symlinks when `../sdk/Lilu.kext` / `../sdk/VirtualSMC.kext`
+> exist but the in-repo links are missing; `prepare_virtual_smc()` additionally
+> accepts the prebuilt kext layout.
+> **`./Scripts/build.sh --clean` now runs normally on this machine (exit 0)**, with no
+> need for a manual `xcodebuild` + zip. CI has no `../sdk`, so its behaviour is
+> exactly as before.
 >
-> 本仓库同时存在两种产物，口径不同、都可用：
+> This repo currently has two kinds of artifacts, with different scopes, both usable:
 >
-> | 产物 | 内容 | 用途 |
+> | Artifact | Contents | Purpose |
 > |---|---|---|
-> | `build/Release.zip` | `Scripts/build.sh` 产出，根目录三个产物（`SMCAMDProcessor.kext` / `AMD Power Gadget.app` / `AMDRyzenCPUPowerManagement.kext`） | CI 口径的全量发布包 |
-> | `build/AMDRyzenCPUPowerManagement-0.7.6.kext.zip` | 仅 kext，7 个文件、保留符号表 | 直接装进 EFI 的部署包（下面步骤用它） |
+> | `build/Release.zip` | Produced by `Scripts/build.sh`; three artifacts at the root (`SMCAMDProcessor.kext` / `AMD Power Gadget.app` / `AMDRyzenCPUPowerManagement.kext`) | The CI-scope full release package |
+> | `build/AMDRyzenCPUPowerManagement-0.7.6.kext.zip` | kext only, 7 files, symbol table retained | The deployment package installed directly into EFI (the steps below use it) |
 
-> **boot 关键操作不代执行**（沿用 0.7.4 的记录惯例），请手动安装：
+> **Critical boot operations are not performed on your behalf** (following the
+> recording convention established in 0.7.4); please install manually:
 
 ```bash
 sudo diskutil mount disk0s1
-# 备份旧 kext
+# Back up the old kext
 sudo cp -R /Volumes/EFI/EFI/OC/Kexts/AMDRyzenCPUPowerManagement.kext \
            ~/AMDRyzenCPUPowerManagement-0.7.5.bak.kext
 sudo rm -rf /Volumes/EFI/EFI/OC/Kexts/AMDRyzenCPUPowerManagement.kext
-# 解压安装
+# Unzip and install
 cd /tmp && rm -rf amdkext && mkdir amdkext && cd amdkext
 unzip -q <repo>/build/AMDRyzenCPUPowerManagement-0.7.6.kext.zip
 sudo cp -R AMDRyzenCPUPowerManagement.kext /Volumes/EFI/EFI/OC/Kexts/
-# 重启后验证版本
+# Verify the version after rebooting
 kmutil showloaded --list-only | grep -i amdryzen
 ```
 
-验证要点：
+Verification points:
 
-| 项 | 期望 |
+| Item | Expectation |
 |---|---|
-| 启动日志 | `AMDCPUSupport::start, Physical Count: 16, Logical Count: 16`（L1 缓存数值此时已修正） |
-| App | 能读到 kext 版本 `0.7.6`，无"版本过旧"提示 |
-| App 功率读数 | 对外值本批**未变**（Q1=b，仍取 legacy 公式）；数值应与 0.7.5 一致 |
-| App P-state 编辑 | root 运行或带 `-amdpnopchk` 时正常；否则走既有"无权限"提示路径 |
-| 睡眠/唤醒 | 无 panic；`pmset -g log` 的唤醒次数与 0.7.5 同量级 |
+| Boot log | `AMDCPUSupport::start, Physical Count: 16, Logical Count: 16` (the L1 cache value is already corrected at this point) |
+| App | Can read kext version `0.7.6`, with no "version too old" prompt |
+| App power reading | The external value is **unchanged** in this batch (Q1=b, still the legacy formula); the value should match 0.7.5 |
+| App P-state editing | Works when run as root or with `-amdpnopchk`; otherwise it takes the existing "no permission" prompt path |
+| Sleep/wake | No panic; the wake count in `pmset -g log` is on the same order as 0.7.5 |
 
-回滚：把 `~/AMDRyzenCPUPowerManagement-0.7.5.bak.kext` 拷回 EFI 即可。
+Rollback: copy `~/AMDRyzenCPUPowerManagement-0.7.5.bak.kext` back into EFI.
 
-### 5.2 T8 的专项验证（RAPL 双值对照 + P1 改写保护）
+### 5.2 Dedicated Validation of T8 (RAPL Dual-Value Comparison + P1 Rewrite Protection)
 
-T8 按 Q1=(b) 落地：**对外功率值不变**，修正值只在 `-amdpdbg` 下并排打印。
-要验证的是"两个值的关系"，而不是"新值对不对"。
+T8 is implemented per Q1=(b): **the external power value is unchanged**, and the
+corrected value is only printed side by side under `-amdpdbg`.
+What needs to be validated is "the relationship between the two values", not
+"whether the new value is correct".
 
-**准备**：给 OpenCore 的 boot args 加上 `-amdpdbg`，重启。
+**Preparation**: add `-amdpdbg` to OpenCore's boot args and reboot.
 
-**1. 双值对照（Q1=b 的核心）**
+**1. Dual-value comparison (the core of Q1=b)**
 
 ```bash
-# 实时看双值日志（每 30 s 一条）
+# Watch the dual-value log live (one line every 30 s)
 log stream --predicate 'eventMessage CONTAINS "updatePackageEnergy"' --info
 ```
 
-期望日志形如：
+Expected log shape:
 
 ```
 AMDCPUSupport::updatePackageEnergy: legacy 52.317 W | corrected 53.584 W (delta +1.267 W, ratio 1.0241)
 ```
 
-判读要点：
+Reading points:
 
-- `ratio` 应是一个**稳定常数**（= 1 / (TU × 1000) = 2^TU / 1000；
-  AMD 典型 TU = 0xA ⇒ ratio ≈ 1.0241）。若 ratio 随负载抖动，说明换算里还有别的问题。
-- `legacy` 应与 App 里显示的功率**一致**（App 读的就是对外值）。
-- 空闲时 `legacy` 应落到接近 0，而不是一个固定的小底噪。
-- **第一条**日志不应是巨大的开机尖峰（Round 4 M1 已修：开机时播种能量基线，
-  第一次采样只建基线、不产出读数）。
+- `ratio` should be a **stable constant** (= 1 / (TU × 1000) = 2^TU / 1000;
+  AMD's typical TU = 0xA ⇒ ratio ≈ 1.0241). If the ratio fluctuates with load, the
+  conversion still has another problem.
+- `legacy` should be **identical** to the power shown in the App (the App reads
+  exactly the external value).
+- When idle, `legacy` should drop to nearly 0 rather than settling at a small fixed
+  noise floor.
+- The **first** log line should not be a huge boot spike (Round 4 M1 already fixed
+  this: the energy baseline is seeded at boot, so the first sample only establishes
+  the baseline and produces no reading).
 
-**2. 唤醒后无尖峰（O24）**
+**2. No spike after wake (O24)**
 
 ```bash
-# 触发一次睡眠/唤醒，然后立刻看功率
+# Trigger a sleep/wake, then immediately look at the power
 log stream --predicate 'eventMessage CONTAINS "updatePackageEnergy"' --info
 ```
 
-期望：唤醒后**第一条**日志不出现几百瓦的尖峰；日志里能看到
-`energy baseline re-established after sleep`（重建基线那一次不产出读数）。
+Expected: the **first** log line after wake does not show a spike of several hundred
+watts; the log shows `energy baseline re-established after sleep` (the run that
+rebuilds the baseline produces no reading).
 
-**3. 开机 P1 改写（O26）**
+**3. Boot-time P1 rewrite (O26)**
 
 ```bash
 log show --predicate 'eventMessage CONTAINS "init_PState"' --info | tail -5
 ```
 
-期望（`-amdpdbg` 下）：
+Expected (under `-amdpdbg`):
 
 ```
 AMDCPUSupport::pmRyzen_init_PState: P0 fid=… dfs=… (…. MHz); P1 def 0x… -> 0x… (fid … -> …)
 ```
 
-- `P1 def` 的新旧值应当不同（说明改写确实发生了）。
-- 若出现 `failed to write MSR 0xC0010065`，说明写入被拒绝且**固件 P1 定义保持原样**
-  —— 这是**安全降级**，不是故障；但要在汇报里记下来。
-  - 注意（Round 4 M2）：这条 WARN **只在 `_wrmsr_carefully` 符号存在时**才可能
-    出现 —— `write_msr()` 在该符号缺失时回退到裸 `wrmsr64` 并恒报成功，
-    那种配置下写入检测不到失败。**没有出现 WARN 不等于写入被验证过**。
-- **各核 P1 定义应一致**（Round 4 M7）：改写从裸 `wrmsr64`（仅当前 CPU）
-  换成了 `write_msr`（走 `_wrmsr_carefully`，全核写 + 一次全核 rendezvous）。
-  写入值本身未变。
+- The old and new `P1 def` values should differ (showing that the rewrite really
+  happened).
+- If `failed to write MSR 0xC0010065` appears, the write was rejected and **the
+  firmware's P1 definition is left untouched** — this is a **safe degradation**, not
+  a failure; but it must be recorded in the report.
+  - Note (Round 4 M2): this WARN can **only appear when the `_wrmsr_carefully` symbol
+    exists** — when that symbol is missing, `write_msr()` falls back to a bare
+    `wrmsr64` and always reports success, so in that configuration a failed write
+    cannot be detected. **No WARN appearing does not mean the write was verified**.
+- **The P1 definitions across cores should be consistent** (Round 4 M7): the rewrite
+  changed from a bare `wrmsr64` (current CPU only) to `write_msr` (going through
+  `_wrmsr_carefully`, an all-core write + one all-core rendezvous).
+  The written value itself is unchanged.
 
-**4. RAPL 读失败不再产生假尖峰（O12）**
+**4. RAPL read failures no longer produce false spikes (O12)**
 
-无法在正常机器上稳定构造读失败。静态验证已由自检脚本覆盖
-（`read_msr()` 返回值被检查、读失败时跳过采样且不动基线）。
+A read failure cannot be reliably constructed on a healthy machine. Static validation
+is already covered by the self-check script (the `read_msr()` return value is
+checked, and on read failure the sample is skipped without touching the baseline).
 
 ---
 
-## 六、风险评估和缓解措施
+## VI. Risk Assessment and Mitigation
 
-| 风险 | 等级 | 缓解 |
+| Risk | Level | Mitigation |
 |---|---|---|
-| 裸 MSR 访问在不支持的机型上触发 #GP | 高 | T1 启动期逐个探测，探测失败自动退回 carefully 路径 |
-| 改动 idle 中断契约影响 PM 行为 | 高 | T0 先核实 `inw $0xf2` 语义；单独小步提交 + 现场验证 |
-| 唤醒恢复下沉导致 P-state 生效延迟 | 中 | 唤醒后首个 tick 用短间隔（50 ms）；必要时保留 PM 回调内的最小同步动作 |
-| 屏障串行化改变用户态写操作时序 | 中 | 采用方案 a（IOCommandGate）保持同步语义；核对 App 侧时序依赖 |
-| 功率换算修正改变用户可见数值 | 中 | 与用户核对；保留 `debugEnabled` 下的新旧双值日志以便对照 |
-| `pmRyzen_init_PState()` 掩码修正改变开机 P1 定义 | 中 | 与 O26 的决策一并做；先在 `-amdpdbg` 下打印新旧值对比 |
-| 符号降级路径导致功能静默失效 | 中 | 每条降级路径都加 `IOLog` 告警 + 用户态可查询的状态位 |
-| 裸访问掩盖真实读写失败 | 低 | 裸路径只用于"必然存在"的 MSR；读写结果靠既有校验逻辑判定 |
-| 改动面过大引入回归 | 中 | 按 T9 → T2 → T3 → T4 → T5 分步提交，每步独立编译 + 独立审核 |
+| Bare MSR access triggers #GP on unsupported models | High | T1 probes each one at boot; on probe failure it automatically falls back to the carefully path |
+| Changing the idle interrupt contract affects PM behaviour | High | T0 first verifies the semantics of `inw $0xf2`; a separate small-step commit + on-site validation |
+| Sinking the wake restore delays the P-state taking effect | Medium | Use a short interval (50 ms) for the first tick after wake; if necessary keep the minimal synchronous action inside the PM callback |
+| Serializing the barrier changes user-space write timing | Medium | Adopt option a (IOCommandGate) to preserve the synchronous semantics; cross-check the App-side timing dependencies |
+| The power conversion fix changes user-visible values | Medium | Check with the user; keep the old/new dual-value log under `debugEnabled` for comparison |
+| The `pmRyzen_init_PState()` mask fix changes the boot-time P1 definition | Medium | Do it together with the O26 decision; first print the old and new values under `-amdpdbg` for comparison |
+| The symbol degradation path causes features to fail silently | Medium | Every degradation path gets an `IOLog` warning + a status bit queryable from user space |
+| Bare access masks genuine read/write failures | Low | The bare path is used only for MSRs that "necessarily exist"; read/write results are judged by the existing validation logic |
+| An overly large change surface introduces regressions | Medium | Commit in steps T9 → T2 → T3 → T4 → T5, each with its own build + its own review |
 
-**硬约束（继承自 2026-08-26 事故教训）**：
+**Hard constraints (inherited from the lessons of the 2026-08-26 incident)**:
 
-- PM 路径**不引入任何新锁**；
-- PM 路径**不做 IOLog**（仅 `-amdpdbg` 且在屏障外）；
-- PM 路径**不 panic**（一律降级）。
-
----
-
-## 七、阶段 0 输出(spec)
-
-- 路径：`.omc/fullauto/amdpowermgmt-076-optimization/spec.md`
-- 需包含：`## Assumptions Made` / `## Decisions Made`
-- 初版假定：
-  - P-state 定义 MSR 全 package 一致（沿用 REVIEW_FIX 的 D2）；
-  - `sleepState.cpb` 语义为"期望状态"（沿用 D3）；
-  - HWCR 缓存采用"读调用 CPU → 写全核"语义（O22 的 (b) 方案，T4 待决）。
+- The PM path **introduces no new locks**;
+- The PM path **performs no IOLog** (only under `-amdpdbg`, and only outside the barrier);
+- The PM path **does not panic** (always degrade).
 
 ---
 
-## 八、需用户确认的事项
+## VII. Phase 0 Output (spec)
 
-> **2026-10-29 已决策**（Q1~Q4 全部回复，结论见下表"决策"列）。
+- Path: `.omc/fullauto/amdpowermgmt-076-optimization/spec.md`
+- Must contain: `## Assumptions Made` / `## Decisions Made`
+- Initial assumptions:
+  - The P-state definition MSRs are identical across the whole package (following D2
+    from REVIEW_FIX);
+  - The semantics of `sleepState.cpb` are "expected state" (following D3);
+  - The HWCR cache uses the "read the calling CPU → write all CPUs" semantics (option
+    (b) of O22, pending decision in T4).
 
-| # | 事项 | 选项 | 建议 | **决策** |
+---
+
+## VIII. Items Requiring User Confirmation
+
+> **Decided on 2026-10-29** (Q1~Q4 all answered; conclusions in the "Decision" column
+> below).
+
+| # | Item | Options | Recommendation | **Decision** |
 |---|---|---|---|---|
-| Q1 | 功率读数修正后**数值会变化**（当前为系统性缩放，修正后与真实功耗对齐） | (a) 直接修正 (b) 先在 `-amdpdbg` 下双值对照一周再修正 | (b) | **(b)** —— T8 里同时算出"修正值"与"现值"，默认仍对外给**现值**，两者只在 `-amdpdbg` 下并排打印。一周对照确认后，再用单独一次提交把对外值切到修正值 |
-| Q2 | O26 开机改写固件 P1 定义 | (a) 保留但加保护 (b) 删除改写 | (a) | **(a)** —— 保留改写，但加保护：改用可失败可检测的 `write_msr`（不再用裸 `wrmsr64`）、值域校验、`-amdpdbg` 下打印改写前后的值 |
-| Q3 | O27 idle 路径 | (a) 仅恢复中断状态 (b) 同时改用 MWAIT 分支 | (a)，(b) 另开任务 | **(a)** —— 属 T2，本批不动；本轮只做 T8 |
-| Q4 | 唤醒恢复下沉带来的 P-state 生效延迟 | (a) 接受 ≤1 tick (b) 保留 PM 回调内最小同步动作 | (a)，现场验证后再定 | 沿用建议 (a)，**待 72h 现场验证后再定**（不影响 T8） |
+| Q1 | **Power readings will change** after the correction (currently a systematic scaling error; after the fix they align with real consumption) | (a) fix directly (b) compare both values under `-amdpdbg` for a week first, then fix | (b) | **(b)** — T8 computes the "corrected value" and the "current value" simultaneously; by default the **current value** is still what is returned externally, and the two are only printed side by side under `-amdpdbg`. After a week of comparison confirms it, a separate commit switches the external value to the corrected one |
+| Q2 | O26 rewriting the firmware's P1 definition at boot | (a) keep it but add protection (b) remove the rewrite | (a) | **(a)** — keep the rewrite but add protection: switch to the failure-detectable `write_msr` (no longer a bare `wrmsr64`), add range validation, and print the before/after values under `-amdpdbg` |
+| Q3 | O27 idle path | (a) only restore the interrupt state (b) also switch to the MWAIT branch | (a), with (b) as a separate task | **(a)** — it belongs to T2 and is out of scope for this batch; this round only does T8 |
+| Q4 | P-state activation delay introduced by sinking the wake restore | (a) accept ≤1 tick (b) keep a minimal synchronous action inside the PM callback | (a), to be decided after on-site validation | Follow the recommendation (a); **to be finalized after the 72h on-site validation** (does not affect T8) |
 
 ---
 
-## 九、实施顺序和依赖关系
+## IX. Implementation Order and Dependencies
 
 ```
-T9（符号校验 / 空指针防护 / 清理）   ← 最高优先：消除用户态可触发的 panic
-T7（stop 死循环）  ┐
-T8（RAPL/DfsId）    ├─ 互相独立，可与主线并行
-T10（Ring Buffer）  ┘
+T9（symbol validation / null-pointer protection / cleanup）   ← highest priority: eliminates user-space-triggerable panics
+T7（stop infinite loop）  ┐
+T8（RAPL/DfsId）           ├─ mutually independent, can run in parallel with the main line
+T10（Ring Buffer）        ┘
 
-T0（XNU / AMD PPR 核实）
- └─ T1（裸访问原语 + 启动期探测）
-      ├─ T2（idle 路径 + 中断契约）      ← 最高风险，独立小步发货
-      ├─ T3（屏障内采集 + IOLog 外移）
-      └─ T4（HWCR 缓存 + 广播语义）
-           └─ T5（唤醒恢复下沉 + PStateCtl 一致性）
-                └─ T6（屏障串行化）
+T0（XNU / AMD PPR verification）
+ └─ T1（bare access primitives + boot-time probe）
+      ├─ T2（idle path + interrupt contract）      ← highest risk, shipped as an independent small step
+      ├─ T3（in-barrier sampling + moving IOLog out）
+      └─ T4（HWCR cache + broadcast semantics）
+           └─ T5（sinking the wake restore + PStateCtl consistency）
+                └─ T6（barrier serialization）
 
-T11（用户态读路径去 MSR 化）← 依赖 T4 的缓存
+T11（removing MSR access from user-space read paths）← depends on T4's cache
 
-全部完成 ──► T12（版本号 / 编译 / 循环审核 / 部署 / 72h 验证）
+All done ──► T12（version number / build / iterative review / deployment / 72h validation）
 ```
 
-**分阶段发货建议**：T9（panic 防护）可作为 **0.7.6 抢先版**单独落地并现场验证；
-T2、T7、T8 可各自作为独立小版本落地，不必等 T1~T6 全部完成；
-T3~T6 作为 0.7.6 主体一次发布。
+**Recommendation for staged shipping**: T9 (panic protection) can land on its own as
+a **0.7.6 early release** and be validated on site;
+T2, T7 and T8 can each land as independent minor versions without waiting for T1~T6
+to be complete;
+T3~T6 are released together as the main body of 0.7.6.
 
 ---
 
-## 十、外部审核意见
+## X. External Review Comments
 
-### Round 1（独立只读子代理，2026-10-29）
+### Round 1 (Independent read-only sub-agent, 2026-10-29)
 
-**VERDICT: PARTIAL** —— 15 条中 13 条成立、1 条误报、1 条前提有误；
-另独立发现 13 条遗漏项（O20~O30）。结论集整体可用，**但不能按初稿实施**。
+**VERDICT: PARTIAL** — of the 15 items, 13 hold, 1 is a false positive and 1 rests on
+a wrong premise; 13 additional omissions were independently found (O20~O30). The set
+of conclusions is usable as a whole, **but the plan must not be implemented as
+originally drafted**.
 
-### 已采纳的修正
+### Corrections Adopted
 
-| 修正项 | 原稿 | 修正后 |
+| Correction | Original draft | After correction |
 |---|---|---|
-| RAPL 位掩码 | 判定 `& 0x1f`/`& 0xf` 截断，建议改 `& 0xff`/`& 0x3f` | **撤销该修改** —— AMD 布局为 ESU 12:8 / TU 19:16 / PU 3:0，现有掩码正确（已由 LHM `Amd17Cpu.cs` + AMD E-SMI + PPR 三源互证） |
-| 屏障重叠的线程归属 | "用户态写路径可能与 work loop 线程重叠" | 表述精确化：三条用户态写路径**从不**在 work loop 线程执行；真正危险的一对是 PM 线程 `restoreWakeState` vs 在途 tick 屏障（O8） |
-| init 块范围 | "初始化块整体在屏障内" | 改为"屏障部分"（`cpp:172-197` 在屏障外，其中还有一次 `-amdpdbg` 下的 HWCR 读） |
-| 能量读失败后果 | "读失败保持 0" | 改为：读失败 ⇒ `energyValue=0` ⇒ 走回绕分支 ⇒ **巨大假值 → 功率尖峰**（严重度上调） |
-| `pmRyzen_stop()` 可达性 | "kext 停止/卸载时死循环" | 限定为：常规卸载被 `KERN_FAILURE` 拒绝，触发条件是 `IOService::stop()` 被调用 |
-| 频率种子影响 | "首个采样跨越睡眠间隙" | 改为"陈旧基线未被失效"；多数情况被 `cpp:654` 拦截并重新基线，不发布坏值 |
-| DfsId 掩码实害 | 未限定 | 限定：P0 的 DfsId 实际 <0x20，截断罕见；真正问题是"派生 P1 FID 并写回 MSR"的副作用（O26） |
-| 量纲错误性质 | "依赖错误系数恰好抵消的脆弱巧合" | 改为：固定缩放系数 `1000/2^TU` 的**系统性缩放误差**（TU=10 少 2.3%，TU=16 少 98.5%） |
-| O16 文件引用 | `pmAMDRyzen.c:623-632` | 更正为 `cpp:623-632`（`pmAMDRyzen.c` 仅 415 行） |
+| RAPL bit masks | Judged that `& 0x1f`/`& 0xf` truncate, suggesting `& 0xff`/`& 0x3f` | **Retract that change** — the AMD layout is ESU 12:8 / TU 19:16 / PU 3:0, and the existing masks are correct (cross-verified from three sources: LHM `Amd17Cpu.cs` + AMD E-SMI + PPR) |
+| Thread attribution of the barrier overlap | "The user-space write path may overlap with the work loop thread" | Rephrased for precision: the three user-space write paths **never** execute on the work loop thread; the genuinely dangerous pair is the PM thread's `restoreWakeState` vs an in-flight tick barrier (O8) |
+| Scope of the init block | "The whole initialization block is inside the barrier" | Changed to "the barrier portion" (`cpp:172-197` is outside the barrier, and it contains an additional HWCR read under `-amdpdbg`) |
+| Consequence of an energy read failure | "A failed read stays 0" | Changed to: read failure ⇒ `energyValue=0` ⇒ takes the wraparound branch ⇒ **huge bogus value → power spike** (severity raised) |
+| Reachability of `pmRyzen_stop()` | "Infinite loop when the kext stops/unloads" | Narrowed to: regular unload is rejected with `KERN_FAILURE`; the trigger condition is a call to `IOService::stop()` |
+| Impact of the frequency seed | "The first sample spans the sleep gap" | Changed to "the stale baseline is not invalidated"; in most cases `cpp:654` blocks it and re-baselines, so no bad values are published |
+| Practical harm of the DfsId mask | Unqualified | Narrowed: P0's DfsId is actually <0x20, so truncation is rare; the real problem is the side effect of "deriving the P1 FID and writing it back to the MSR" (O26) |
+| Nature of the dimensional error | "A fragile coincidence where wrong coefficients happen to cancel" | Changed to: a **systematic scaling error** from the fixed coefficient `1000/2^TU` (2.3% low at TU=10, 98.5% low at TU=16) |
+| O16 file reference | `pmAMDRyzen.c:623-632` | Corrected to `cpp:623-632` (`pmAMDRyzen.c` is only 415 lines) |
 
-### 新增问题（已全部纳入 §1.3）
+### New Issues (All Folded into §1.3)
 
-O20/O21（**HIGH**：用户态可触发内核 panic）、O22、O23、O24、O25、O26、O27、
-O28、O29、O30。
+O20/O21 (**HIGH**: user-space-triggerable kernel panic), O22, O23, O24, O25, O26, O27,
+O28, O29, O30.
 
-### 未能独立复核的边界
+### Boundaries That Could Not Be Independently Verified
 
-XNU `rdmsr_carefully`/`wrmsr_carefully` 是否获取 `cpu_lock` —— 本机无 XNU 源码
-可达，无法独立复核 ⇒ **O1~O6 的严重度定级**（而非代码事实）不作背书；
-该项已自列为 T0 前置核实项，与核验结论一致。
+Whether XNU `rdmsr_carefully`/`wrmsr_carefully` takes `cpu_lock` — XNU source is not
+reachable on this machine, so it cannot be independently reviewed ⇒ the **severity
+ratings of O1~O6** (as opposed to the code facts) are not endorsed; this item was
+self-listed as a T0 prerequisite verification, consistent with the verification
+conclusion.
 
-### Round 2（代码阶段，只读子代理，2026-10-29）
+### Round 2 (Code stage, read-only sub-agent, 2026-10-29)
 
-**VERDICT: CONDITIONAL** —— 本批声称修好的 9 组问题中 8 组确认到位（O20/O21/O15/O11/O4/O23/T9.5 + 附加项），
-无 BLOCKER、无逻辑反转、无 off-by-one、无 ABI/语义变更、无 PM 路径新增 IOLog 或锁；
-但**必须合并前修掉 3 项**（均为 O28 缺陷类的残留口子），另有 2 项既有 MAJOR 被顺带发现。
+**VERDICT: CONDITIONAL** — of the 9 groups of issues this batch claims to have fixed,
+8 are confirmed in place (O20/O21/O15/O11/O4/O23/T9.5 + the extras), with no BLOCKER,
+no logic inversion, no off-by-one, no ABI/semantic change, and no new IOLog or locks
+on the PM path;
+but **3 items must be fixed before merging** (all residual openings of the O28 defect
+class), and 2 pre-existing MAJORs were discovered along the way.
 
-**必须修（已全部修完）**：
+**Must fix (all already fixed)**:
 
-| 编号 | 严重度 | 问题 | 修法 |
+| ID | Severity | Issue | Fix |
 |---|---|---|---|
-| F1 | MAJOR | 新增的 `hwcrInitRetryLeft[cpu_number()]` 无上界检查 ⇒ 越界写发生在**全核屏障内** | init 块与常规 tick 开头加 `cpu_num >= CPUInfo::MaxCpus` 钳位；物理核下标 `physical` 同样钳位 |
-| F2 | MAJOR | `cpu_num >= 64` 的跳过让 `pmRyzen_num_phys` 与 `num_logi` 失配 ⇒ `totalNumberOfPhysicalCores` 可 >64 ⇒ 用户态越界读 | 只统计"有 lcpu 注册成功"的物理核；`start()` 追加 `> CPUInfo::MaxCpus` 检查 |
-| F3 | MINOR | `pmRyzen_avgload_pcpu()` 裸解引用（用户态 selector 6 可达） | 改走 `pmRyzen_get_lcpu()` + NULL 检查 + 除零保护 |
-| F6 | MINOR | 已提交的文档链接指向未纳入 git 的计划文件 | `git add docs/Task/Active/`（提交时必须带上） |
+| F1 | MAJOR | The newly added `hwcrInitRetryLeft[cpu_number()]` has no upper bound check ⇒ the out-of-bounds write happens **inside the all-core barrier** | Add `cpu_num >= CPUInfo::MaxCpus` clamping at the start of the init block and of the regular tick; clamp the physical core index `physical` as well |
+| F2 | MAJOR | The `cpu_num >= 64` skip makes `pmRyzen_num_phys` inconsistent with `num_logi` ⇒ `totalNumberOfPhysicalCores` can exceed 64 ⇒ out-of-bounds read in user space | Only count physical cores that "have a successfully registered lcpu"; add a `> CPUInfo::MaxCpus` check in `start()` |
+| F3 | MINOR | `pmRyzen_avgload_pcpu()` dereferences bare (reachable from user-space selector 6) | Route through `pmRyzen_get_lcpu()` + NULL check + divide-by-zero protection |
+| F6 | MINOR | A committed document link points to a plan file that was not added to git | `git add docs/Task/Active/` (must be included in the commit) |
 
-**顺带修掉**：
+**Fixed Along the Way**:
 
-| 编号 | 严重度 | 问题 | 修法 |
+| ID | Severity | Issue | Fix |
 |---|---|---|---|
-| F4 | MINOR | `presentAlert()` 用 0 表示"没问到用户"，而 0 是合法按钮下标 | 哨兵改为 `UINT_MAX` |
-| F5 | MINOR | `init()` 重试 50×2 s = 100 s 开机卡顿；`kextloadAlerts` 每轮自增导致弹窗语义失真 | 收紧到 20×1 s；`kextloadAlerts` 只在首次失败时自增一次 |
-| F7 | MINOR | PM 注册泄漏：拓扑非法导致 `start()` 返回 false 时，pmDispatch 未注销 | 失败分支显式 `pmRyzen_stop()` |
-| F9 | NIT | `_tscFreq` 缺失的注释自相矛盾（写"按初始化失败处理"，实际是降级） | 注释改正 |
-| P2 | MAJOR（既有） | `read_msr(kMSR_RAPL_PWR_UNIT)` 失败即 `panic()`（start 路径上的内核 panic） | 降级为"功率测量不可用"（`raplValid`），并加入 O32 |
-| P1 | MAJOR（既有） | UserClient 全部输出型 selector 不校验用户缓冲区容量 ⇒ **用户态可控内核堆溢出** | 全部改为 `checkOutputSize()`；selector 92 补 NUL 结束符。加入 O31 / T13 |
+| F4 | MINOR | `presentAlert()` uses 0 to mean "the user was not asked", but 0 is a valid button index | Change the sentinel to `UINT_MAX` |
+| F5 | MINOR | `init()` retrying 50×2 s = 100 s stalls the boot; `kextloadAlerts` incrementing every round distorts the dialog's semantics | Tighten to 20×1 s; `kextloadAlerts` increments only once, on the first failure |
+| F7 | MINOR | PM registration leak: when an invalid topology makes `start()` return false, pmDispatch is not unregistered | Explicitly call `pmRyzen_stop()` in the failure branch |
+| F9 | NIT | The comment for a missing `_tscFreq` contradicts itself (it says "handle as an initialization failure", but it is actually a degradation) | Correct the comment |
+| P2 | MAJOR (pre-existing) | `read_msr(kMSR_RAPL_PWR_UNIT)` failure leads to `panic()` (a kernel panic on the start path) | Degrade to "power measurement unavailable" (`raplValid`), and add it to O32 |
+| P1 | MAJOR (pre-existing) | None of UserClient's output-producing selectors validates the user buffer capacity ⇒ **user-space-controllable kernel heap overflow** | Change all of them to `checkOutputSize()`; add a NUL terminator to selector 92. Add to O31 / T13 |
 
-**未修（记录）**：
+**Not Fixed (recorded)**:
 
-- F8（NIT）：`pmRyzen_stop()` 里的 `if(i >= XNU_MAX_CPU) break;` 当前不可达，
-  但它保护着 `pmRyzen_cpunum_to_lcpu[i]` 的数组访问 —— 保留作为防御性边界。
-- F10（NIT）：`cpu_to_processor` 从未被调用，其判空是死代码 —— 无害，保留告警。
-- P4（MINOR，既有）：`pstateDumpRetryLeft` / `pstateDumpPending` 被用户态线程与
-  work loop 线程无同步读写 —— 属 T5 范围。
+- F8 (NIT): `if(i >= XNU_MAX_CPU) break;` in `pmRyzen_stop()` is currently
+  unreachable, but it guards the array access to `pmRyzen_cpunum_to_lcpu[i]` — kept
+  as a defensive boundary.
+- F10 (NIT): `cpu_to_processor` is never called, so its null check is dead code —
+  harmless, kept with its warning.
+- P4 (MINOR, pre-existing): `pstateDumpRetryLeft` / `pstateDumpPending` are read and
+  written without synchronization between the user-space thread and the work loop
+  thread — this belongs to T5's scope.
 
-**未能验证**：本机非 Hackintosh 目标机（无 AMD Zen 拓扑、无 XNU PM 调度），
-因此 `pmRyzen_stop()` 的实际收敛时序、`cpu_awake` 的跨核可见性、
->64 核拓扑下的越界实际后果、`kunc_alert` 缺失时的端到端行为
-**均只有静态推理与编译期证据，无运行时证据** ⇒ §5.1 的 72 小时现场验证仍然必须执行。
+**Not verified**: this machine is not a Hackintosh target machine (no AMD Zen
+topology, no XNU PM scheduling), so the actual convergence timing of
+`pmRyzen_stop()`, the cross-core visibility of `cpu_awake`, the real-world
+consequences of out-of-bounds access on >64-core topologies, and the end-to-end
+behaviour when `kunc_alert` is missing **all rest on static reasoning and
+compile-time evidence, with no runtime evidence** ⇒ the 72 hours of on-site
+validation in §5.1 must still be performed.
 
-### Round 3（代码阶段，只读子代理，2026-10-29）
+### Round 3 (Code stage, read-only sub-agent, 2026-10-29)
 
-**VERDICT: CONDITIONAL** —— 本批的修复方向与实现质量整体正确，
-F2/F3/F4/F7/F9/P1 已确认修好且与实现自洽；审查期间出现的
-`checkOutputSize()` 自递归（必然内核栈溢出 panic）已在审查进行中被修掉、
-产物同步。**合并前需修 3 项**，另建议修 2 项。
+**VERDICT: CONDITIONAL** — the fix direction and implementation quality of this
+batch are correct overall, F2/F3/F4/F7/F9/P1 are confirmed fixed and consistent with
+the implementation; the `checkOutputSize()` self-recursion that appeared during the
+review (a guaranteed kernel stack-overflow panic) was already fixed while the review
+was in progress, and the artifacts were synced. **3 items must be fixed before
+merging**, with 2 more recommended.
 
-子代理独立复现了自递归缺陷：把 `checkOutputSize()` 抽出来单独编译运行，
-得到 `Segmentation fault: 11 (exit=139)` —— 在 kext 里就是内核栈溢出 panic，
-且触发条件是**任意一次**输出型 selector 调用（App 启动即调 selector 8）。
+The sub-agent independently reproduced the self-recursion defect: extracting
+`checkOutputSize()` and compiling and running it on its own yields
+`Segmentation fault: 11 (exit=139)` — in the kext that is a kernel stack-overflow
+panic, and the trigger condition is **any** output-producing selector call (the App
+calls selector 8 at startup).
 
-**必须修（M1/M2/M3）**：
+**Must fix (M1/M2/M3)**:
 
-| 编号 | 严重度 | 问题 | 触发条件 | 修法 |
+| ID | Severity | Issue | Trigger condition | Fix |
 |---|---|---|---|---|
-| M1 | MAJOR（既有残留） | selector 92 对 `getReadableStringForFan()` 返回值直接 `strlen()`，未判 NULL；且三个 SuperIO 家族的边界检查是 `fan > activeFansOnSystem`（off-by-one），负下标也放行 | 用户态把扇区号传成 > `activeFansOnSystem` ⇒ helper 返回 `nullptr` ⇒ `strlen(NULL)` ⇒ **一次调用即内核 panic**；传 `== activeFansOnSystem` ⇒ `kFAN_READABLE_STRS[fan]` 越界读 ⇒ 读到野指针再 `strlen` ⇒ 同样可能 panic | UserClient 侧先做下标范围校验 + 返回指针判空；三个 SuperIO 家族的 18 处边界检查统一改为 `fan < 0 \|\| fan >= activeFansOnSystem` |
-| M2 | MAJOR（F1 未覆盖的同类越界） | `pmRyzen_cpus[XNU_MAX_CPU]` 仍被 `cpu_number()` / `preferredCPU` 无钳位索引 | 逻辑核数 > 64，或 `preferredCPU` ≥ 64 | `pmRyzen_doPState_reset()` 加上界钳位并跳过；`pmRyzen_machine_idle()` 用 `tracked` 判定 + 静态暂存结构兜底未注册核；`pmRyzen_choose_cpu()` 钳位 `preferredCPU` 与 `pmRyzen_last_woken_cpu`；`pmRyzen_get_processor()` 越界返回 NULL |
-| M3 | MAJOR（既有残留，与 P2 同类） | `pmRyzen_init_PState()` 整数除零 ⇒ start 路径 #DE ⇒ 内核 panic | `MSR_PSTATE_0` 读失败（`pmRyzen_rdmsr_safe()` 读失败返回 0）或 DfsId 字段为 0 | 分母为 0 时放弃改写固件（降级）；顺带把整数除法改成浮点除法（原式会截断小数，推出来的 P0 频率是错的）；P1 的 FID 加 8 位值域保护 |
+| M1 | MAJOR (pre-existing residual) | Selector 92 calls `strlen()` directly on the return value of `getReadableStringForFan()` without a NULL check; and the boundary check in the three SuperIO families is `fan > activeFansOnSystem` (off-by-one), which also lets negative indices through | User space passes a fan number > `activeFansOnSystem` ⇒ the helper returns `nullptr` ⇒ `strlen(NULL)` ⇒ **one call panics the kernel**; passing `== activeFansOnSystem` ⇒ an out-of-bounds read of `kFAN_READABLE_STRS[fan]` ⇒ a wild pointer is read and then `strlen`ed ⇒ likewise a possible panic | Validate the index range and the returned pointer on the UserClient side; change the 18 boundary checks in the three SuperIO families uniformly to `fan < 0 \|\| fan >= activeFansOnSystem` |
+| M2 | MAJOR (a similar out-of-bounds not covered by F1) | `pmRyzen_cpus[XNU_MAX_CPU]` is still indexed by `cpu_number()` / `preferredCPU` without clamping | More than 64 logical cores, or `preferredCPU` ≥ 64 | Add upper-bound clamping and skipping in `pmRyzen_doPState_reset()`; use a `tracked` check in `pmRyzen_machine_idle()` plus a static scratch structure to cover unregistered cores; clamp `preferredCPU` and `pmRyzen_last_woken_cpu` in `pmRyzen_choose_cpu()`; return NULL on out-of-bounds in `pmRyzen_get_processor()` |
+| M3 | MAJOR (pre-existing residual, same class as P2) | `pmRyzen_init_PState()` divides by zero as an integer ⇒ #DE on the start path ⇒ kernel panic | The `MSR_PSTATE_0` read fails (`pmRyzen_rdmsr_safe()` returns 0 on read failure) or the DfsId field is 0 | Give up rewriting the firmware when the denominator is 0 (degrade); also change the integer division to floating-point division (the original form truncated the fraction, so the derived P0 frequency was wrong); add an 8-bit range protection for P1's FID |
 
-**建议修（m1/m2，已修）**：
+**Recommended Fixes (m1/m2, already fixed)**:
 
-| 编号 | 严重度 | 问题 | 修法 |
+| ID | Severity | Issue | Fix |
 |---|---|---|---|
-| m1 | MINOR（文档） | 符号查找重试的注释单位/历史描述三处错误：注释写"每次间隔 1 s ⇒ 上限约 20 s"，实际常量是**毫秒**（总等待 ≈ 20 ms）；注释写"原为 50×2 s"，实际原实现是**无限**重试（每次 2 ms）；最终日志打印 21 与上限常量 20 对不上 | 注释按实际口径改正并说明为什么按 20 ms（内核静态符号不会"晚点出现"，多等只会拖长开机）；日志同时打印实际次数与重试上限 |
-| m2 | MINOR（文档） | `presentAlert()` 的 hpp 注释仍写"response 置 0"，与实现的 `UINT_MAX` 矛盾 | 注释改为 `UINT_MAX` 并补上"为什么不是 0"（0 是合法按钮下标） |
+| m1 | MINOR (documentation) | Three errors in the comment about the symbol lookup retry: the comment says "1 s between attempts ⇒ a cap of about 20 s", but the constant is actually in **milliseconds** (total wait ≈ 20 ms); the comment says "previously 50×2 s", but the original implementation retried **infinitely** (2 ms each time); the final log prints 21 while the cap constant is 20, so they do not match | Correct the comment to the actual semantics and explain why 20 ms (kernel static symbols do not "show up later", and waiting longer only lengthens the boot); have the log print both the actual attempt count and the retry cap |
+| m2 | MINOR (documentation) | The hpp comment for `presentAlert()` still says "response set to 0", contradicting the implemented `UINT_MAX` | Change the comment to `UINT_MAX` and add "why not 0" (0 is a valid button index) |
 
-**接受残留（m3）**：
+**Residual Accepted (m3)**:
 
-`start()` 的坏拓扑分支（`num_phys == 0`）会先注销 XNU 默认 dispatch、再注销自己的
-dispatch ⇒ 系统此后**一个 PM dispatch 都没有** ⇒ CPU 永远进不了 idle、无 C-state。
-本轮**不改**，理由：
+The bad-topology branch of `start()` (`num_phys == 0`) first unregisters XNU's default
+dispatch and then unregisters its own ⇒ the system afterwards has **no PM dispatch at
+all** ⇒ the CPU can never enter idle and there is no C-state.
+This round **does not change it**, for these reasons:
 
-1. 该分支**实际不可达** —— `num_phys` 只统计"有 lcpu 注册成功"的物理核，
-   `num_logi == 0` 意味着拓扑全空；`num_phys > CPUInfo::MaxCpus` 在
-   "每个被计入的核都贡献 ≥1 个 lcpu、且 lcpu 的 cpu_num < 64"的不变式下不可能成立。
-2. 唯一正确的修法需要 XNU `pmKextRegister(version, NULL, &cb)`（"装回默认 dispatch"）
-   或二次注册的语义 —— **本机无 XNU 源码可核实**（T0 前置项）。
-   二次注册若触发内核 `panic("pmKextRegister: called after PM init")`，
-   后果比现状更严重（开机 panic ⇒ 重启循环），违反"PM 路径不 panic"铁律。
-3. 待 T0 解锁后再处理：届时把"恢复默认 dispatch"放在
-   `pmRyzen_init()` 内、`cb.initComplete()` **之前**，并用静态副本保存默认
-   dispatch 函数表以规避"只保存指针"的语义歧义。
+1. The branch is **practically unreachable** — `num_phys` only counts physical cores
+   "that have a successfully registered lcpu", so `num_logi == 0` means the topology is
+   entirely empty; and `num_phys > CPUInfo::MaxCpus` cannot hold under the invariant
+   "every counted core contributes ≥1 lcpu, and the lcpu's cpu_num < 64".
+2. The only correct fix requires XNU `pmKextRegister(version, NULL, &cb)`
+   ("restore the default dispatch") or the semantics of a second registration —
+   **the XNU source is not available on this machine to verify it** (a T0 prerequisite).
+   If a second registration triggers the kernel
+   `panic("pmKextRegister: called after PM init")`, the consequence is worse than the
+   status quo (boot panic ⇒ reboot loop), violating the "no panic on the PM path" iron
+   rule.
+3. Handle it once T0 is unblocked: at that point place the "restore the default
+   dispatch" inside `pmRyzen_init()`, **before** `cb.initComplete()`, and keep a static
+   copy of the default dispatch function table to sidestep the semantic ambiguity of
+   "saving only the pointer".
 
-**未能验证**：同 Round 2 —— 本机非 Hackintosh 目标机，
-M1/M2 的实际越界后果、M3 的除零在真实硬件上是否可触发、
-`pmRyzen_stop()` 的收敛时序均**只有静态推理与编译期证据**。
+**Not verified**: same as Round 2 — this machine is not a Hackintosh target machine,
+so the actual out-of-bounds consequences of M1/M2, whether M3's division by zero is
+triggerable on real hardware, and the convergence timing of `pmRyzen_stop()` **all
+rest on static reasoning and compile-time evidence only**.
 
-### Round 4（代码阶段，聚焦 T8，只读子代理，2026-10-29）
+### Round 4 (Code stage, focused on T8, read-only sub-agent, 2026-10-29)
 
-**VERDICT: CONDITIONAL** —— T8 的四项改动（O12/O13/O24/O26）全部按已登记的
-D22–D26 决策实现；Q1=(b)「对外值不变」在**源码级、编译器级、产物机器码级**
-三重验证均成立；Q2=(a) 的开机改写仍会发生且失败可安全降级；
-**无 BLOCKER / HIGH / MAJOR**。扣分项为 2 个 MEDIUM + 5 个 LOW + 1 个 NIT。
+**VERDICT: CONDITIONAL** — all four of T8's changes (O12/O13/O24/O26) were
+implemented according to the already registered D22–D26 decisions; Q1=(b) "the
+external value is unchanged" holds under **source-level, compiler-level and
+artifact machine-code-level** triple verification; Q2=(a)'s boot-time rewrite still
+happens and fails safely with degradation;
+**no BLOCKER / HIGH / MAJOR**. The deductions are 2 MEDIUM + 5 LOW + 1 NIT.
 
-**Q1 约束的三重验证（对外功率值逐位不变）**：
+**Triple Verification of the Q1 Constraint (the external power value is bit-for-bit unchanged)**:
 
-| 层级 | 证据 |
+| Level | Evidence |
 |---|---|
-| 源码级 | 旧 `e *= pwrTimeUnit * 1000` 解析为 `e = e * (pwrTimeUnit * 1000)`；新代码 `eLegacy = eCorrected * (pwrTimeUnit * 1000.0)`，结合律一致；`1000`(int)→double 为精确提升 |
-| 编译器级 | 独立编译旧/新函数体，`mulsd <1000.0 常量>` → `mulsd` 的指令序列**同构** |
-| 机器码级 | 产物反汇编：`movsd pwrTimeUnit` → `mulsd 0x2c19(%rip)`（=1000.0）→ `mulsd %xmm1` → `movsd %xmm0, uniPackageEnergy` |
+| Source level | The old `e *= pwrTimeUnit * 1000` parses as `e = e * (pwrTimeUnit * 1000)`; the new code `eLegacy = eCorrected * (pwrTimeUnit * 1000.0)` is consistent with the associativity rule; the `1000`(int)→double conversion is exact |
+| Compiler level | Compiling the old and new function bodies independently yields an **isomorphic** instruction sequence for `mulsd <1000.0 constant>` → `mulsd` |
+| Machine-code level | Disassembly of the artifact: `movsd pwrTimeUnit` → `mulsd 0x2c19(%rip)` (=1000.0) → `mulsd %xmm1` → `movsd %xmm0, uniPackageEnergy` |
 
-另用独立程序在 AMD 典型单位（TU=0xA / ESU=0x0D）下扫描近百万组样本：
-**非回绕区间 8638 个样本位级完全相同（0 处差异）**；差异**只**出现在
-32 位回绕区 —— 正是 O12③ 要修的地方。实测双值比值
-`corrected/legacy = 1.024000`（= 2^TU / 1000），即修正后读数高约 2.4%。
+An independent program additionally scanned nearly a million samples at typical AMD
+units (TU=0xA / ESU=0x0D): **in the non-wraparound range all 8638 samples are
+bit-identical (0 differences)**; differences appear **only** in the 32-bit wraparound
+region — exactly the place O12③ is meant to fix. The measured dual-value ratio is
+`corrected/legacy = 1.024000` (= 2^TU / 1000), i.e. the corrected reading is about
+2.4% higher.
 
-**已修（Round 4 意见全部落地）**：
+**Fixed (all Round 4 comments landed)**:
 
-| 编号 | 严重度 | 问题 | 修法 |
+| ID | Severity | Issue | Fix |
 |---|---|---|---|
-| M1 | MEDIUM | 开机后**首个**功率读数仍是巨大假尖峰 —— `lastUpdateEnergyValue` 从未被播种，第一次采样的 delta = 整个 RAPL 计数器而分母只有 ~50 ms。该尖峰会**直接污染 Q1 计划的那一周双值对照**（对照日志第一行就是巨大假值） | `initWorkLoop()` 里置 `pwrNeedRebaseline = true;`，复用 O24 的机制：首次采样只建基线、不产出读数 |
-| M2 | MEDIUM | O26 的「可检测写」是**有条件的** —— `write_msr()` 在 `_wrmsr_carefully` 缺失时回退裸 `wrmsr64` 并恒返回成功，那种配置下失败分支永不触发 | 代码注释与 §5.2 的现场验证预期都改成与代码一致（见下） |
-| M3 | LOW | `pwrNeedRebaseline` 在睡眠分支置位，与在飞 tick 存在竞态 ⇒ 标志可能被提前消费而丢失（窗口 ~µs / tick 50~1200 ms，概率约 1e-6/次睡眠，但后果正是 O24 的目标症状） | 置位点移到**唤醒分支**的 `resumeWorkLoop()` **之前** —— 此刻工作循环仍是 disabled 的，不可能有 tick 抢先消费 |
-| M4 | LOW | 缺 `p1fid == 0` 护栏 —— 写进去会让 P1 频率变成 0 MHz（比不改写更糟）；O13 放宽掩码后命中概率略升 | 加 `if(p1fid == 0) return;`，与既有 `p1dfs == 0` 护栏并列 |
-| M5 | LOW | `seconds <= 0.0` 护栏不覆盖注释点名的 `xnuTSCFreq == 0`（除以 0 得 +inf，通不过该护栏 ⇒ 静默 0 W）；`tscFreqValid` 只看符号存在、不校验数值 | `start()` 里改成 `tscFreqValid = (xnuTSCFreq > 0);`；注释改正 |
-| M6 | LOW | PM 侧新增 WARN 未受 `pmRyzen_debug_enabled` 门控，与 D26 字面口径不符 | **不改代码**（该 WARN 正是用户需要看到的失败告警，且符合该文件既有惯例），改为修正 D26 的措辞：PM 侧**详细**日志受门控，WARN 级失败告警不受门控 |
-| M7 | LOW | 写入作用域变化未登记：裸 `wrmsr64`（仅当前 CPU）→ `write_msr`（走 `_wrmsr_carefully`，全核写 + 一次全核 rendezvous） | 在 §十三 的文件日志中登记；现场验证时确认各核 P1 定义一致（`-amdpdbg` 日志已打印改写前后值） |
-| M8 | LOW | 32 位「回绕」与「计数器复位」无法区分 —— 非睡眠路径的复位（S0ix、驱动重载等）仍会产生巨大尖峰 | **接受为已知限制**（属 O24 范畴扩展，本轮不改），登记在案 |
-| NIT-1 | NIT | 重建路径用 `ctsc`、常规路径用第二次 `rdtsc64()`，两处基线时间戳来源不一致（相对误差 ~1e-6） | **不改** —— 常规路径的 `pwrLastTSC = rdtsc64()` 与 0.7.5 一致，改动会让对外值偏离"逐位相同"的承诺（Q1 的对照前提） |
+| M1 | MEDIUM | The **first** power reading after boot is still a huge false spike — `lastUpdateEnergyValue` was never seeded, so the first sample's delta = the entire RAPL counter while the denominator is only ~50 ms. The spike **directly pollutes the week-long dual-value comparison planned in Q1** (the first line of the comparison log is a huge bogus value) | Set `pwrNeedRebaseline = true;` in `initWorkLoop()`, reusing O24's mechanism: the first sample only establishes the baseline and produces no reading |
+| M2 | MEDIUM | O26's "detectable write" is **conditional** — when `_wrmsr_carefully` is missing, `write_msr()` falls back to a bare `wrmsr64` and always returns success, so in that configuration the failure branch is never triggered | Change the code comments and §5.2's on-site validation expectations to match the code (see below) |
+| M3 | LOW | Setting `pwrNeedRebaseline` in the sleep branch races with an in-flight tick ⇒ the flag may be consumed early and lost (window ~µs / tick 50~1200 ms, probability about 1e-6 per sleep, but the consequence is exactly O24's target symptom) | Move the set point to the **wake branch**, **before** `resumeWorkLoop()` — at that moment the work loop is still disabled, so no tick can consume it first |
+| M4 | LOW | Missing the `p1fid == 0` guard — writing it would make the P1 frequency 0 MHz (worse than not rewriting); the hit probability rises slightly after O13 relaxes the mask | Add `if(p1fid == 0) return;`, alongside the existing `p1dfs == 0` guard |
+| M5 | LOW | The `seconds <= 0.0` guard does not cover the `xnuTSCFreq == 0` case named in the comment (dividing by 0 yields +inf, which does not fail the guard ⇒ silent 0 W); `tscFreqValid` only checks that the symbol exists and does not validate the value | Change it in `start()` to `tscFreqValid = (xnuTSCFreq > 0);`; correct the comment |
+| M6 | LOW | The new WARN on the PM side is not gated by `pmRyzen_debug_enabled`, which contradicts the literal wording of D26 | **Do not change the code** (this WARN is precisely the failure alert the user needs to see, and it matches this file's existing conventions); instead correct D26's wording: **detailed** logs on the PM side are gated, WARN-level failure alerts are not |
+| M7 | LOW | The change in write scope is not registered: bare `wrmsr64` (current CPU only) → `write_msr` (going through `_wrmsr_carefully`, an all-core write + one all-core rendezvous) | Register it in the file log in §XIII; during on-site validation confirm that the P1 definitions are consistent across cores (the `-amdpdbg` log already prints the before/after values) |
+| M8 | LOW | 32-bit "wraparound" and "counter reset" cannot be distinguished — a reset on a non-sleep path (S0ix, driver reload, etc.) still produces a huge spike | **Accept as a known limitation** (an extension of O24's scope, not changed this round) and record it |
+| NIT-1 | NIT | The rebuild path uses `ctsc` while the regular path uses a second `rdtsc64()`, so the two baseline timestamps come from different sources (relative error ~1e-6) | **Do not change** — the regular path's `pwrLastTSC = rdtsc64()` is consistent with 0.7.5, and changing it would make the external value deviate from the "bit-for-bit identical" promise (the premise of Q1's comparison) |
 
-**未能验证**（同前几轮）：本机非 Hackintosh 目标机，RAPL 计数器的实际值、
-`_wrmsr_carefully` 缺失场景的实测行为、`wrmsr_carefully` 是否取 `cpu_lock`
-（XNU 源码不可达）、IOKit 定时器在 `enableAllEventSources()` 后是否自动重新 arm
-（若主定时器唤醒后不再 tick，`pwrNeedRebaseline` 永不消费，功率读数冻结在
-睡眠前值 —— 属 0.7.5 既有行为）。
+**Not verified** (same as the previous rounds): this machine is not a Hackintosh
+target machine, so the actual RAPL counter values, the measured behaviour in the
+`_wrmsr_carefully`-missing scenario, whether `wrmsr_carefully` takes `cpu_lock`
+(the XNU source is not reachable), and whether the IOKit timer re-arms automatically
+after `enableAllEventSources()` (if the main timer does not tick again after waking,
+`pwrNeedRebaseline` is never consumed and the power reading stays frozen at the
+pre-sleep value — existing 0.7.5 behaviour).
 
 ---
 
-## 十一、验收结果
+## XI. Acceptance Results
 
-| 项 | 状态 | 证据 |
+| Item | Status | Evidence |
 |---|---|---|
-| `xcodebuild -scheme AMDRyzenCPUPowerManagement -configuration Release build` | ✅ | BUILD SUCCEEDED；改动文件内零 warning |
+| `xcodebuild -scheme AMDRyzenCPUPowerManagement -configuration Release build` | ✅ | BUILD SUCCEEDED; zero warnings in the changed files |
 | `xcodebuild -scheme "AMD Power Gadget" -configuration Release build` | ✅ | BUILD SUCCEEDED |
-| 独立只读子代理复审无 MAJOR/BLOCKER | ✅ | Round 1 PARTIAL → Round 2/3/4 CONDITIONAL，MAJOR/BLOCKER 已全部清零 |
-| 屏障内无 IOLog | ✅ | 花括号级扫描：cpp 屏障区间 `(157-219)(250-307)(849-857)(894-898)(1081-1097)(1167-1193)`、pmAMDRyzen.c `(195)` 内均无 IOLog |
-| PM 路径无新增锁 | ✅ | diff 内无 `OSLock/IOLock/mutex/spinlock/IOCommandGate` |
-| PM 路径无 panic | ✅ | 全 kext 无 `panic(` 调用（注释已剥离） |
-| 用户态 ABI 不变 | ✅ | UserClient 与 App 侧零改动；selector 编号 / `SleepState` 布局 / 结构体大小未变 |
-| 「调用返回即可见」语义不变 | ✅ | 功率选择子仍现读 `uniPackageEnergy` |
-| 对外功率值逐位不变（Q1=b） | ✅ | 源码级 + 编译器级 + 机器码级三重验证；非回绕区间 8638 样本 0 差异 |
-| 自检门禁 | ✅ | `.omc/fullauto/amdpowermgmt-076-optimization/selfcheck.py` 76/76 通过 |
-| `Scripts/build.sh --clean` | ✅ | exit 0；`build/Release.zip`（91 文件 / 5767754 字节）；断链软链场景下自动恢复后仍 exit 0（提交 `fda899b`） |
-| **运行时验证** | ❌ **未做** | 本机非 Hackintosh 目标机 —— 部署与 72h 现场验证必须由用户在目标机执行（§5.1 / §5.2） |
+| Independent read-only sub-agent re-review finds no MAJOR/BLOCKER | ✅ | Round 1 PARTIAL → Round 2/3/4 CONDITIONAL; all MAJOR/BLOCKER have been cleared |
+| No IOLog inside the barrier | ✅ | Brace-level scan: no IOLog in the cpp barrier ranges `(157-219)(250-307)(849-857)(894-898)(1081-1097)(1167-1193)` nor in pmAMDRyzen.c `(195)` |
+| No new locks on the PM path | ✅ | The diff contains no `OSLock/IOLock/mutex/spinlock/IOCommandGate` |
+| No panic on the PM path | ✅ | The whole kext has no `panic(` call (comments stripped) |
+| User-space ABI unchanged | ✅ | Zero changes on the UserClient and App sides; selector numbers / `SleepState` layout / struct sizes unchanged |
+| The "visible on return" semantics unchanged | ✅ | The power selector still reads `uniPackageEnergy` live |
+| The external power value is bit-for-bit unchanged (Q1=b) | ✅ | Source-level + compiler-level + machine-code-level triple verification; 8638 samples in the non-wraparound range with 0 differences |
+| Self-check gate | ✅ | `.omc/fullauto/amdpowermgmt-076-optimization/selfcheck.py` passes 76/76 |
+| `Scripts/build.sh --clean` | ✅ | exit 0; `build/Release.zip` (91 files / 5767754 bytes); still exit 0 after automatic recovery in the broken-symlink scenario (commit `fda899b`) |
+| **Runtime validation** | ❌ **Not performed** | This machine is not a Hackintosh target machine — deployment and the 72h on-site validation must be performed by the user on the target machine (§5.1 / §5.2) |
 
 ---
 
-## 十二、经验教训
+## XII. Lessons Learned
 
-1. **位域不能凭"同类寄存器"推断**：初稿把 Intel 的 RAPL 位布局套到 AMD 上，
-   差点把**正确代码改错**。教训：跨厂商引用寄存器定义时，必须锁定到
-   本仓 `hpp` 自引的那份参考实现（这里是 LHM `Amd17Cpu.cs`），并交叉三源。
-2. **"仓库根因文档断言"不等于已验证事实**：`rdmsr_carefully` 取 `cpu_lock`
-   这一前提至今没有 XNU 源码原文背书，严重度定级必须显式挂上该前提（T0）。
-3. **崩溃路径的优先级高于时序优化**：O20/O21（空指针 / 未校验符号）与 PM 时序
-   无关，却是**任何用户态调用都可能直接 panic** 的路径 —— 审计应把
-   "用户态可达的 panic" 单独列为一个检查维度，而不是混在 PM 时序里。
-4. **只读核验子代理是有效的**：它推翻了 1 条误报、修正了 8 条表述、
-   补出 13 条遗漏（含 2 条 HIGH），避免了"按错误方案实施"。
+1. **Bit fields cannot be inferred from "a similar register"**: the first draft applied
+   Intel's RAPL bit layout to AMD and nearly **broke correct code**. Lesson: when
+   citing register definitions across vendors, lock onto the reference implementation
+   self-cited by this repo's `hpp` (here LHM's `Amd17Cpu.cs`) and cross-check three
+   sources.
+2. **"The repo's root cause document asserts it" is not a verified fact**: the premise
+   that `rdmsr_carefully` takes `cpu_lock` still has no backing from the original XNU
+   source, so severity ratings must explicitly carry that premise (T0).
+3. **Crash paths take priority over timing optimizations**: O20/O21 (null pointer /
+   unvalidated symbols) are unrelated to PM timing, yet they are paths where **any
+   user-space call could panic directly** — the audit should list "user-space
+   reachable panics" as a separate review dimension instead of mixing them into PM
+   timing.
+4. **Read-only verification sub-agents are effective**: they overturned 1 false
+   positive, corrected 8 statements, and surfaced 13 omissions (including 2 HIGH),
+   which avoided "implementing a wrong plan".
 
 ---
 
-## 十三、Runtime Decisions
+## XIII. Runtime Decisions
 
-> 约定：修改下列任一文件前，必须先读本节。
+> Convention: this section must be read before modifying any of the files below.
 
 ### File: AMDRyzenCPUPowerManagement/AMDRyzenCPUPowerManagement.hpp
-- T9（2026-10-29, Phase 1）：删除 `updateClockSpeed()` 声明（无调用点）；
-  新增 `presentAlert()`（统一告警入口，判空）；
-  新增成员 `hwcrInitRetryLeft[MaxCpus]`（O4 重试预算）、
-  `pstateDumpRetryExhausted`（O23 屏障外报告标志）、`tscFreqValid`（O21）、
-  `raplValid`（O32 RAPL 单位读取降级）。
-- **T8（2026-10-29, Round 4）**：新增成员 `pwrNeedRebaseline`（O24 睡眠后重建
-  能量基线的标志）、`lastPowerDiagNs`（O12 双值对照日志的节流时间戳）；
-  `pmRyzen_wrmsr_safe()` 声明改为返回 `int`（与 C 侧的 `extern "C"` 定义一致）。
-- **Round 3 m2（2026-10-29）**：`presentAlert()` 的注释"response 置 0"改为
-  `UINT_MAX`，并补上"为什么不是 0"（0 是合法按钮下标，会被误读成用户同意）。
-  - Review verdict: Round 2 CONDITIONAL → 已按 F1/F4/F5/F7 意见修完；
-    Round 3 CONDITIONAL → m1/m2 已修，m3 接受残留（见 §十）
+- T9 (2026-10-29, Phase 1): removed the `updateClockSpeed()` declaration (no call
+  sites);
+  added `presentAlert()` (unified alert entry point, null-checked);
+  added the members `hwcrInitRetryLeft[MaxCpus]` (O4 retry budget),
+  `pstateDumpRetryExhausted` (O23 out-of-barrier reporting flag), `tscFreqValid`
+  (O21), and `raplValid` (O32 RAPL unit read degradation).
+- **T8 (2026-10-29, Round 4)**: added the members `pwrNeedRebaseline` (O24 flag for
+  rebuilding the energy baseline after sleep) and `lastPowerDiagNs` (O12 throttle
+  timestamp for the dual-value comparison log);
+  the `pmRyzen_wrmsr_safe()` declaration changed to return `int` (consistent with the
+  `extern "C"` definition on the C side).
+- **Round 3 m2 (2026-10-29)**: the `presentAlert()` comment "response set to 0" was
+  changed to `UINT_MAX`, plus an explanation of "why not 0" (0 is a valid button
+  index and would be misread as the user consenting).
+  - Review verdict: Round 2 CONDITIONAL → fixed per the F1/F4/F5/F7 comments;
+    Round 3 CONDITIONAL → m1/m2 fixed, m3 residual accepted (see §X)
 
 ### File: AMDRyzenCPUPowerManagement/AMDRyzenCPUPowerManagement.cpp
-- T9（2026-10-29, Phase 1）：`init()` 符号查找加上限，超限降级到裸 `wrmsr64` 并 IOLog；
-  删除 `pmRyzen_symtable_ready`（只写不读）。
-- T9（2026-10-29, Phase 1）：`start()` 校验 `_tscFreq`、`_cpu_to_processor`；
-  `pmRyzen_init()` 返回 false 或拓扑非法时 `start()` 返回 false（并显式 `pmRyzen_stop()`
-  注销 pmDispatch，Round 2 F7）；修正 `cpuCacheL1_perCore` 的复制粘贴错误。
-- T9（2026-10-29, Phase 1）：新增 `presentAlert()` 实现 —— 弹窗不可用时降级 IOLog
-  并返回 false（"没问到用户" ≠ "用户同意"）。
-- O23（2026-10-29, Phase 1）：屏障内 IOLog 改为置 `pstateDumpRetryExhausted`，
-  由屏障外打印。
-- O4（2026-10-29, Phase 1）：HWCR 初始化重试预算 `PMRYZEN_HWCR_RETRY_BUDGET`(20)，
-  每次唤醒重置。
-- 引用漂移修正（2026-10-29）：`restoreWakeState` 的 TODO 注释不再指向
-  根因文档中不存在的 "§4 risk #5"。
-- **Round 2 F1（2026-10-29）**：init 块与常规 tick 开头加
-  `cpu_num >= CPUInfo::MaxCpus` 钳位（越界的核直接跳过，不再触碰任何
-  定长 per-CPU 数组）；物理核下标 `physical` 同样钳位（>64 物理核机器上
-  `pcore_num` 可达 255）。
-- **Round 2 F4（2026-10-29）**：`presentAlert()` 的"没问到用户"哨兵从 0 改为
-  `UINT_MAX` —— 0 是合法的按钮下标（CFUserNotification 的 default）。
-- **Round 2 F5（2026-10-29）**：符号查找重试从 50×2 s 收紧到 20×1 s；
-  `kextloadAlerts` 只在首次失败时自增一次（否则弹窗变成 "Kext alert detected: 21"）。
-- **Round 2 P2 / O32（2026-10-29）**：start 路径上的 `panic("unable to read power
-  unit")` 降级为 `raplValid = false` + IOLog，功率测量停用而不是把机器带走。
-- **Round 3 m1（2026-10-29）**：符号查找重试的注释按实际口径改正 ——
-  常量单位是**毫秒**（总等待 ≈ 20 ms，不是注释原先写的 20 s）；
-  原实现是**无限**重试（每次 2 ms），不是注释原先写的 50×2 s。
-  并在超限日志里同时打印实际查找次数与重试上限（退出时 `lookupAttempts` = 上限 + 1，
-  只印一个数字会让人对不上代码）。
-- **T8 / O12（2026-10-29, Round 4）**：`updatePackageEnergy()` 修正 RAPL 换算 ——
-  ① `read_msr(kMSR_PKG_ENERGY_STAT, ...)` 检查返回值，失败则**跳过本次采样**
-  （保留上一次的 `uniPackageEnergy`，且不动基线）；② 回绕改用无符号自然回绕
-  `uint32_t energyDelta = (uint32_t)(energyValue - lastUpdateEnergyValue)`
-  （旧公式 `UINT32_MAX - lastUpdateEnergyValue` 丢掉了 `1 + energyValue`）；
-  ③ 修正值 `eCorrected`（对齐 LHM，不含 `pwrTimeUnit`）与旧值 `eLegacy`
-  **同时算出**，**对外仍然给旧值**（Q1=b）；旧值的乘法括号位置与 0.7.5 严格一致
-  （`e * (pwrTimeUnit * 1000)`，浮点乘法不结合），保证逐位相同。
-  - **Round 4 M1（2026-10-29）**：`initWorkLoop()` 里置 `pwrNeedRebaseline = true;`
-    —— 播种能量基线。原先 `lastUpdateEnergyValue` 从未被播种，开机后第一个采样
-    的 delta = 整个 RAPL 计数器而分母只有 ~50 ms ⇒ 数千瓦量级的假尖峰，
-    且会**直接污染 Q1 计划的那一周双值对照**（对照日志第一行）。
-  - **Round 4 M3（2026-10-29）**：`pwrNeedRebaseline` 的置位点从**睡眠分支**
-    移到**唤醒分支**的 `resumeWorkLoop()` 之前 —— 睡眠分支置位与在飞 tick
-    存在竞态（工作循环线程可能抢先消费掉标志）。
-  - **Round 4 M5（2026-10-29）**：`tscFreqValid` 不再看"符号存在"就算有效，
-    改成 `tscFreqValid = (xnuTSCFreq > 0);` —— 符号存在不等于值有效。
-- **T8 / O24（2026-10-29, Round 4）**：`seconds <= 0.0` 零除保护；
-  新增成员 `pwrNeedRebaseline` —— 睡眠路径（`setPowerState()` 的
-  powerStateOrdinal == 0 分支）**只置一个 bool 标志**（该路径必须无锁、
-  且不读任何 MSR），唤醒后第一次采样消费它：只对齐基线，不产出读数。
-- **T8 / O26（2026-10-29, Round 4）**：`pmRyzen_wrmsr_safe()` 返回类型
-  `void` → `int`（1 = 成功），使写入可检测；`pmRyzen_init_PState()` 改用它
-  取代裸 `wrmsr64`；新增全局 `pmRyzen_debug_enabled`（`-amdpdbg` 在 PM 侧的镜像），
-  由 `start()` 在 `pmRyzen_init()` **之前**同步。
-  - Review verdict: Round 2 CONDITIONAL → 已按 F1/F4/F5/F7/P2 意见修完；
-    Round 3 CONDITIONAL → m1/m2 已修，m3 接受残留（见 §十）；
-    Round 4 待填
+- T9 (2026-10-29, Phase 1): `init()`'s symbol lookup gained a cap, degrading to a
+  bare `wrmsr64` with an IOLog when exceeded;
+  removed `pmRyzen_symtable_ready` (written but never read).
+- T9 (2026-10-29, Phase 1): `start()` validates `_tscFreq` and `_cpu_to_processor`;
+  when `pmRyzen_init()` returns false or the topology is invalid, `start()` returns
+  false (and explicitly calls `pmRyzen_stop()` to unregister pmDispatch, Round 2
+  F7); the `cpuCacheL1_perCore` copy-paste error was fixed.
+- T9 (2026-10-29, Phase 1): added the `presentAlert()` implementation — when the
+  dialog is unavailable it degrades to IOLog and returns false ("the user was not
+  asked" ≠ "the user agreed").
+- O23 (2026-10-29, Phase 1): the in-barrier IOLog was changed to set
+  `pstateDumpRetryExhausted`, which is printed outside the barrier.
+- O4 (2026-10-29, Phase 1): the HWCR initialization retry budget
+  `PMRYZEN_HWCR_RETRY_BUDGET`(20), reset on every wake.
+- Reference drift fix (2026-10-29): the TODO comment in `restoreWakeState` no longer
+  points at the non-existent "§4 risk #5" in the root cause document.
+- **Round 2 F1 (2026-10-29)**: `cpu_num >= CPUInfo::MaxCpus` clamping added at the
+  start of the init block and of the regular tick (out-of-range cores are skipped
+  outright and no longer touch any fixed-length per-CPU array); the physical core
+  index `physical` is clamped as well (on machines with >64 physical cores
+  `pcore_num` can reach 255).
+- **Round 2 F4 (2026-10-29)**: the "the user was not asked" sentinel in
+  `presentAlert()` changed from 0 to `UINT_MAX` — 0 is a valid button index
+  (CFUserNotification's default).
+- **Round 2 F5 (2026-10-29)**: the symbol lookup retry tightened from 50×2 s to
+  20×1 s; `kextloadAlerts` increments only once, on the first failure (otherwise
+  the dialog becomes "Kext alert detected: 21").
+- **Round 2 P2 / O32 (2026-10-29)**: the `panic("unable to read power unit")` on the
+  start path was degraded to `raplValid = false` + IOLog, disabling power
+  measurement instead of taking the machine down.
+- **Round 3 m1 (2026-10-29)**: the comment on the symbol lookup retry was corrected
+  to the actual semantics — the constant's unit is **milliseconds** (total wait
+  ≈ 20 ms, not the 20 s the comment originally stated);
+  the original implementation retried **infinitely** (2 ms each time), not the 50×2 s
+  the comment originally stated.
+  The over-limit log now prints both the actual lookup count and the retry cap (on
+  exit `lookupAttempts` = cap + 1, and printing only one number makes it impossible
+  to match the code).
+- **T8 / O12 (2026-10-29, Round 4)**: `updatePackageEnergy()` fixes the RAPL
+  conversion —
+  ① the return value of `read_msr(kMSR_PKG_ENERGY_STAT, ...)` is checked, and on
+  failure the sample is **skipped** (keeping the previous `uniPackageEnergy` and
+  leaving the baseline untouched); ② the wraparound now uses unsigned natural
+  wraparound `uint32_t energyDelta = (uint32_t)(energyValue - lastUpdateEnergyValue)`
+  (the old formula `UINT32_MAX - lastUpdateEnergyValue` dropped `1 + energyValue`);
+  ③ the corrected value `eCorrected` (aligned with LHM, without `pwrTimeUnit`) and
+  the old value `eLegacy` are **computed simultaneously**, and **the old value is
+  still what is returned externally** (Q1=b); the old value's multiplication
+  parenthesis position is strictly identical to 0.7.5
+  (`e * (pwrTimeUnit * 1000)`, floating-point multiplication is not associative), which
+  guarantees bit-for-bit equality.
+  - **Round 4 M1 (2026-10-29)**: `initWorkLoop()` sets `pwrNeedRebaseline = true;`
+    — seeding the energy baseline. Previously `lastUpdateEnergyValue` was never
+    seeded, so the first sample after boot had a delta = the entire RAPL counter while
+    the denominator was only ~50 ms ⇒ a false spike on the order of thousands of
+    watts, which **directly pollutes the week-long dual-value comparison planned in
+    Q1** (the first line of the comparison log).
+  - **Round 4 M3 (2026-10-29)**: the set point for `pwrNeedRebaseline` moved from the
+    **sleep branch** to the **wake branch**, before `resumeWorkLoop()` — setting it in
+    the sleep branch races with an in-flight tick (the work loop thread may consume
+    the flag first).
+  - **Round 4 M5 (2026-10-29)**: `tscFreqValid` no longer counts as valid just
+    because the symbol exists; it became `tscFreqValid = (xnuTSCFreq > 0);` — the
+    symbol existing does not mean the value is valid.
+- **T8 / O24 (2026-10-29, Round 4)**: divide-by-zero protection for
+  `seconds <= 0.0`;
+  new member `pwrNeedRebaseline` — the sleep path (the powerStateOrdinal == 0 branch
+  of `setPowerState()`) **only sets one bool flag** (that path must be lock-free and
+  must not read any MSR); the first sample after wake consumes it: it only aligns the
+  baseline and produces no reading.
+- **T8 / O26 (2026-10-29, Round 4)**: the return type of `pmRyzen_wrmsr_safe()`
+  changed from `void` to `int` (1 = success), making writes detectable;
+  `pmRyzen_init_PState()` uses it in place of the bare `wrmsr64`; new global
+  `pmRyzen_debug_enabled` (the PM-side mirror of `-amdpdbg`), synchronized by
+  `start()` **before** `pmRyzen_init()`.
+  - Review verdict: Round 2 CONDITIONAL → fixed per the F1/F4/F5/F7/P2 comments;
+    Round 3 CONDITIONAL → m1/m2 fixed, m3 residual accepted (see §X);
+    Round 4 to be filled in
 
 ### File: AMDRyzenCPUPowerManagement/pmAMDRyzen.c
-- T7（2026-10-29, Phase 1）：`pmRyzen_exit_idle()` 非 MWAIT 分支改为按
-  `target->cpu_awake` 返回（原先恒 true ⇒ `pmRyzen_stop()` 死循环）；
-  `pmRyzen_stop()` 增加 `PMRYZEN_EXIT_IDLE_MAX_SPINS`(1000) 迭代上限、
-  NULL 判空、`pmRyzen_cpu_IPI` 判空。
-- O21（2026-10-29, Phase 1）：`pmRyzen_init()` 改为返回 `boolean_t`；
-  `_pmDispatch`/`_pmUnRegister` 缺失 → 返回 false（服务不发布）；
-  `_tscFreq` 缺失 → 优雅降级（`pmRyzen_tsc_freq = 0`）。
-- O27-partial（2026-10-29, Phase 1）：`pmRyzen_machine_idle()` 在
-  `pmRyzen_tsc_freq == 0` 时跳过负载驱动的 P-state 自动伸缩
-  （否则阈值为 0 会把 CPU 钉死在 P0）。中断状态契约部分待 T2。
-- O28（2026-10-29, Phase 1）：拓扑遍历加 `cpu_num < XNU_MAX_CPU` 越界检查；
-  `pmRyzen_exit_idle()` 加 lcpu/cpu_num 判空。
-- **Round 2 F2（2026-10-29）**：`pmRyzen_num_phys` 改为**只统计有 lcpu 注册成功的
-  物理核** —— 原来无条件计数，在 >64 逻辑核机器上会出现 num_phys > num_logi
-  （甚至 >64），而用户态拿它当 `effFreq_perCore[]` 的循环上界 ⇒ 越界读。
-- **Round 2 F3 / O33（2026-10-29）**：`pmRyzen_avgload_pcpu()` 改走
-  `pmRyzen_get_lcpu()` 并做 NULL 检查与除零保护（该函数由用户态 selector 6 可达）。
-- **Round 2 F9（2026-10-29）**：修正 `_tscFreq` 缺失处理的自相矛盾注释。
-- **Round 3 M2（2026-10-29）**：`pmRyzen_cpus[XNU_MAX_CPU]` 的全部索引点加钳位 ——
-  `pmRyzen_doPState_reset()` 越界直接返回（该核没注册，本就没有 PState 可重置）；
-  `pmRyzen_machine_idle()` 用 `tracked = (cn < XNU_MAX_CPU)` 判定，
-  未注册的核改指向静态暂存结构 `pmRyzen_untracked_cpu`（**不能直接 return**：
-  idle 回调照样会被 XNU 调用，直接返回会让这些核永远空转），
-  且未注册的核不参与负载驱动的 P-state 自动伸缩（暂存结构共用，负载历史无意义）；
-  `pmRyzen_choose_cpu()` 钳位 `preferredCPU` 与 `pmRyzen_last_woken_cpu`；
-  `pmRyzen_get_processor()` 越界返回 NULL；
-  `pmRyzen_last_woken_cpu` 只记录已注册的核。
-- **Round 3 M3（2026-10-29）**：`pmRyzen_init_PState()` 的 DfsId 零除保护 ——
-  分母为 0 时（`pmRyzen_rdmsr_safe()` 读失败返回 0，或 DfsId 字段本身为 0）
-  放弃改写固件而不是整数除零 panic；顺带把整数除法改成浮点除法
-  （原式先做整数除法会截断小数，推出来的 P0 频率是错的）；
-  P1 的 FID 加 8 位值域保护。**DfsId 掩码 `0x1f → 0x3f`（O13）与
-  `write_msr` 化 / 可检测化（O26）已在 T8 一并做（见下）。**
-- **T8 / O13 + O26（2026-10-29, Round 4）**：`pmRyzen_init_PState()` 的
-  DfsId 掩码 `0x1f` → `0x3f`（bits 13:8，6 位，与全仓 `dumpPstate()` 一致）；
-  裸 `wrmsr64` 改写换成可检测的 `pmRyzen_wrmsr_safe()`，写失败打 IOLog 并
-  **保持固件原定义**（安全降级）；改写前后的值在 `-amdpdbg` 下打印。
-  新增全局 `pmRyzen_debug_enabled`（`-amdpdbg` 在 PM 侧的镜像）。
-  - **Round 4 M4（2026-10-29）**：加 `if(p1fid == 0) return;` —— 写 FID=0 的
-    P1 定义会让 P1 频率变成 0 MHz（比不改写更糟）；O13 放宽掩码后命中概率略升。
-  - **Round 4 M7（2026-10-29）**：写入**作用域**变化登记 —— 裸 `wrmsr64`
-    （仅当前 CPU）→ `write_msr`（走 `_wrmsr_carefully`，**全核写 + 一次全核
-    rendezvous**）。写入值本身未变；现场验证时确认各核 P1 定义一致。
-  - **Round 4 M2（2026-10-29）**：「可检测」是**有条件的** ——
-    `write_msr()` 在 `_wrmsr_carefully` 缺失时回退裸 `wrmsr64` 并恒返回成功，
-    那种配置下失败分支永不触发。写入在两条路径上都会发生。代码注释与
-    §5.2 的现场验证预期均已改成与代码一致。
-  - Review verdict: Round 2 CONDITIONAL → 已按 F2/F3/F8/F9 意见修完（F8 保留为防御性边界）；
-    Round 3 CONDITIONAL → M1/M2/M3 已修，m1/m2 已修，m3 接受残留（见 §十）；
-    Round 4 待填
+- T7 (2026-10-29, Phase 1): the non-MWAIT branch of `pmRyzen_exit_idle()` now
+  returns based on `target->cpu_awake` (it was always true ⇒ `pmRyzen_stop()`
+  infinite loop);
+  `pmRyzen_stop()` gained the `PMRYZEN_EXIT_IDLE_MAX_SPINS`(1000) iteration cap,
+  a NULL check, and a `pmRyzen_cpu_IPI` null check.
+- O21 (2026-10-29, Phase 1): `pmRyzen_init()` now returns `boolean_t`;
+  a missing `_pmDispatch`/`_pmUnRegister` ⇒ returns false (the service is not
+  published);
+  a missing `_tscFreq` ⇒ graceful degradation (`pmRyzen_tsc_freq = 0`).
+- O27-partial (2026-10-29, Phase 1): `pmRyzen_machine_idle()` skips the
+  load-driven automatic P-state scaling when `pmRyzen_tsc_freq == 0`
+  (otherwise a threshold of 0 would pin the CPU at P0). The interrupt-state contract
+  part is deferred to T2.
+- O28 (2026-10-29, Phase 1): the topology traversal adds a `cpu_num < XNU_MAX_CPU`
+  out-of-bounds check;
+  `pmRyzen_exit_idle()` adds lcpu/cpu_num null checks.
+- **Round 2 F2 (2026-10-29)**: `pmRyzen_num_phys` now **only counts physical cores
+  with a successfully registered lcpu** — it previously counted unconditionally, so on
+  machines with >64 logical cores num_phys > num_logi could occur (even >64), and
+  user space uses it as the loop bound for `effFreq_perCore[]` ⇒ out-of-bounds read.
+- **Round 2 F3 / O33 (2026-10-29)**: `pmRyzen_avgload_pcpu()` now routes through
+  `pmRyzen_get_lcpu()` with a NULL check and divide-by-zero protection (the function
+  is reachable from user-space selector 6).
+- **Round 2 F9 (2026-10-29)**: fixed the self-contradictory comment about handling
+  a missing `_tscFreq`.
+- **Round 3 M2 (2026-10-29)**: clamping added at every index point of
+  `pmRyzen_cpus[XNU_MAX_CPU]` —
+  `pmRyzen_doPState_reset()` returns directly when out of range (that core was never
+  registered and has no PState to reset in the first place);
+  `pmRyzen_machine_idle()` uses `tracked = (cn < XNU_MAX_CPU)` to decide, and
+  unregistered cores now point at the static scratch structure
+  `pmRyzen_untracked_cpu` (**a direct return is not possible**: the idle callback is
+  still called by XNU, and returning directly would leave those cores spinning
+  forever),
+  and unregistered cores do not take part in load-driven automatic P-state scaling
+  (the scratch structure is shared, so the load history is meaningless);
+  `pmRyzen_choose_cpu()` clamps `preferredCPU` and `pmRyzen_last_woken_cpu`;
+  `pmRyzen_get_processor()` returns NULL when out of range;
+  `pmRyzen_last_woken_cpu` only records registered cores.
+- **Round 3 M3 (2026-10-29)**: the DfsId divide-by-zero protection in
+  `pmRyzen_init_PState()` — when the denominator is 0 (because
+  `pmRyzen_rdmsr_safe()` returns 0 on read failure, or the DfsId field itself is 0)
+  it gives up rewriting the firmware instead of panicking with an integer division
+  by zero; the integer division is also changed to floating-point division
+  (the original form truncated the fraction first, so the derived P0 frequency was
+  wrong);
+  P1's FID gains an 8-bit range protection. **The DfsId mask `0x1f → 0x3f` (O13) and
+  the conversion to a detectable `write_msr` (O26) were done together in T8 (see
+  below).**
+- **T8 / O13 + O26 (2026-10-29, Round 4)**: the DfsId mask in
+  `pmRyzen_init_PState()` changed from `0x1f` to `0x3f` (bits 13:8, 6 bits,
+  consistent with the repo-wide `dumpPstate()`);
+  the bare `wrmsr64` rewrite was replaced with the detectable
+  `pmRyzen_wrmsr_safe()`, which logs via IOLog on write failure and **keeps the
+  firmware's original definition** (safe degradation); the before/after values are
+  printed under `-amdpdbg`.
+  New global `pmRyzen_debug_enabled` (the PM-side mirror of `-amdpdbg`).
+  - **Round 4 M4 (2026-10-29)**: added `if(p1fid == 0) return;` — writing a P1
+    definition with FID=0 would make the P1 frequency 0 MHz (worse than not
+    rewriting); the hit probability rises slightly after O13 relaxes the mask.
+  - **Round 4 M7 (2026-10-29)**: the change in write **scope** is registered — bare
+    `wrmsr64` (current CPU only) → `write_msr` (going through `_wrmsr_carefully`,
+    an **all-core write + one all-core rendezvous**). The written value itself is
+    unchanged; during on-site validation confirm that the P1 definitions are
+    consistent across cores.
+  - **Round 4 M2 (2026-10-29)**: "detectable" is **conditional** —
+    when `_wrmsr_carefully` is missing, `write_msr()` falls back to a bare `wrmsr64`
+    and always returns success, so in that configuration the failure branch is never
+    triggered. The write happens on both paths. The code comments and §5.2's on-site
+    validation expectations have both been changed to match the code.
+  - Review verdict: Round 2 CONDITIONAL → fixed per the F2/F3/F8/F9 comments (F8 is
+    kept as a defensive boundary);
+    Round 3 CONDITIONAL → M1/M2/M3 fixed, m1/m2 fixed, m3 residual accepted (see
+    §X);
+    Round 4 to be filled in
 
 ### File: AMDRyzenCPUPowerManagement/pmAMDRyzen.h
-- T9（2026-10-29, Phase 1）：三个拓扑 inline helper 加边界 + NULL 检查，
-  新增 `pmRyzen_get_lcpu()`；新增 `PMRYZEN_EXIT_IDLE_MAX_SPINS`；
-  `pmRyzen_init()` 返回类型改为 `boolean_t`。
-- **T8（2026-10-29, Round 4）**：`pmRyzen_wrmsr_safe()` 声明改为返回 `int`
-  （1 = 成功），让写入可检测 —— 返回类型用 `int` 而不是 `bool`：
-  头文件是 C 可见的，C 的 `_Bool` 与 C++ 的 `bool` 不是同一个类型，
-  `extern "C"` 链接下用 `int` 才没有 ABI 歧义；
-  新增 `extern int pmRyzen_debug_enabled;`（`-amdpdbg` 在 PM 侧的镜像）。
-  - Review verdict: 待 Round 2 复审
+- T9 (2026-10-29, Phase 1): the three topology inline helpers gained boundary +
+  NULL checks, `pmRyzen_get_lcpu()` was added, `PMRYZEN_EXIT_IDLE_MAX_SPINS` was
+  added, and the return type of `pmRyzen_init()` became `boolean_t`.
+- **T8 (2026-10-29, Round 4)**: the `pmRyzen_wrmsr_safe()` declaration changed to
+  return `int` (1 = success), making writes detectable — the return type is `int`
+  rather than `bool`:
+  the header is visible to C, and C's `_Bool` and C++'s `bool` are not the same type,
+  so using `int` under `extern "C"` linking avoids any ABI ambiguity;
+  added `extern int pmRyzen_debug_enabled;` (the PM-side mirror of `-amdpdbg`).
+  - Review verdict: pending Round 2 re-review
 
 ### File: AMDRyzenCPUPowerManagement/AMDRyzenCPUPMUserClient.cpp
-- T9（2026-10-29, Phase 1）：两处 `(*(fProvider->kunc_alert))(...)` 改为
-  `presentAlert()`（判空）；`hasPrivilege()` 在弹窗不可用时拒绝；
-  `externalMethod()` 的 kextloadAlerts 分支在弹窗不可用时清计数（避免刷屏）。
-- O21-连带（2026-10-29, Phase 1）：selector 6 的 `logical/physical` 整数除法
-  加物理核数为 0 的保护（除零 ⇒ #DE ⇒ 内核 panic）。
-- **T13 / O31（2026-10-29, Round 2 后追加）**：新增 `checkOutputSize()`，
-  **全部输出型 selector**（0/1/2/3/4/5/6/7/8/9/11/13/16/17/18/90/91/92/93/94）
-  在写结构体输出前先校验用户态缓冲区容量，不够则返回 `kIOReturnBadArgument`
-  且一个字节都不写。原先把"想写多少"当成"缓冲区有多大" ⇒ 用户态可控的
-  内核堆溢出。
-  - 只写不读的 selector（10/12/14/15/19/95/96/97）**不做**校验 ——
-    它们通常不带输出缓冲区，校验会误判为错误。
-  - selector 92（扇区名）改为写入 `strlen+1` 字节（含 NUL）——
-    原先只写 strlen 字节、不带 NUL，调用方按 C 字符串读会越界。
-  - 标量输出同样加校验（`checkScalarOutput()`）：selector 2/4/16 会写
-    `scalarOutput[0]`，而用户态可以传 NULL 缓冲区指针 ⇒ 内核空指针写。
-  - App 侧容量已逐一核对：全部 ≥ 内核需求（selector 0/7=64B、1=32B、
-    4=76B、6=64B、16=128B、8=6B …），不改变现有行为。
-- **Round 3 M1（2026-10-29）**：selector 92（扇区名）加下标范围校验与
-  返回指针判空 —— 扇区下标是用户态给的，必须先确认
-  `0 <= fanIndex < getNumberOfFans()`；`getReadableStringForFan()` 对未知下标
-  返回 `nullptr`，`strlen(nullptr)` 会 panic。
-  - Review verdict: Round 2 后追加；Round 3 CONDITIONAL → M1 已修（见 §十）
+- T9 (2026-10-29, Phase 1): the two `(*(fProvider->kunc_alert))(...)` calls became
+  `presentAlert()` (null-checked); `hasPrivilege()` refuses when the dialog is
+  unavailable;
+  the kextloadAlerts branch of `externalMethod()` clears the counter when the dialog
+  is unavailable (avoiding dialog spam).
+- O21-related (2026-10-29, Phase 1): the `logical/physical` integer division in
+  selector 6 gained protection against a physical core count of 0 (division by zero
+  ⇒ #DE ⇒ kernel panic).
+- **T13 / O31 (2026-10-29, appended after Round 2)**: added `checkOutputSize()`;
+  **all output-producing selectors** (0/1/2/3/4/5/6/7/8/9/11/13/16/17/18/90/91/92/93/94)
+  validate the user-space buffer capacity before writing the struct output, returning
+  `kIOReturnBadArgument` and writing not a single byte when it is insufficient.
+  Previously "how much I want to write" was treated as "how big the buffer is" ⇒ a
+  user-space-controllable kernel heap overflow.
+  - Write-only selectors (10/12/14/15/19/95/96/97) are **not** validated — they
+    usually carry no output buffer, and validating them would misreport an error.
+  - Selector 92 (fan name) now writes `strlen+1` bytes (including the NUL) —
+    previously it wrote only strlen bytes without the NUL, and a caller reading it as
+    a C string would run out of bounds.
+  - Scalar outputs are validated as well (`checkScalarOutput()`): selectors 2/4/16
+    write `scalarOutput[0]`, and user space can pass a NULL buffer pointer ⇒
+    kernel null-pointer write.
+  - The App-side capacities were checked one by one: all are ≥ what the kernel
+    requires (selector 0/7=64B, 1=32B, 4=76B, 6=64B, 16=128B, 8=6B …), so existing
+    behaviour is unchanged.
+- **Round 3 M1 (2026-10-29)**: selector 92 (fan name) gained index range validation
+  and a null check on the returned pointer — the fan index comes from user space, so
+  `0 <= fanIndex < getNumberOfFans()` must be confirmed first;
+  `getReadableStringForFan()` returns `nullptr` for an unknown index, and
+  `strlen(nullptr)` panics.
+  - Review verdict: appended after Round 2; Round 3 CONDITIONAL → M1 fixed (see §X)
 
 ### File: Scripts/build.sh
-- **构建脚本修复（2026-10-29, 提交 `fda899b`）**：修「获取 Lilu 最新版本号失败
-  (GitHub API 不可达或触发限流?)」。根因不是网络，而是依赖判定的前提错了 ——
-  仓库根的 `Lilu.kext` / `VirtualSMC.kext` 是 gitignored 的**相对软链**，
-  指向仓库外的 `../sdk`；链接丢失后 `prepare_lilu` 的存在性检查落空，
-  直接跳到联网下载分支并 `die`，而本机其实有可用的预编译依赖。
-  - 新增 `link_local_sdk_dep()`：`../sdk/<name>` 存在而仓库内链接缺失时，
-    在仓库内建立同名相对软链；**断链软链（目标已删）先 `rm -f` 再重建** ——
-    否则 `-e` 失败但 `-L` 命中，链接被原样保留，检查再次落回联网分支，
-    重现同一个报错。
-  - `prepare_virtual_smc()` 增加第二个满足条件：预编译 kext 布局
-    `VirtualSMC.kext/Contents/Resources/VirtualSMCSDK/kern_vsmcapi.hpp`。
-    kext 编译只需要这一个头 —— pbxproj 里 `${PROJECT_DIR}/VirtualSMC` 只是
-    冗余搜索路径，目录不存在不影响编译。
-  - `prepare_lilu()` 删除时区分软链与目录：软链 `rm -f`、目录 `rm -rf`，
-    避免误删仓库外的 `../sdk/Lilu.kext`。
-  - **CI 行为不变**：CI 没有 `../sdk`，`link_local_sdk_dep` 是空操作，
-    仍走原有的下载 / 克隆路径。
-  - 附带记录（非本次改动引起）：清理 DerivedData 后首次构建曾报
-    `XCBuildData/build.db: disk I/O error`，伴随 build service internal
-    inconsistency；`killall XCBBuildService` 后重跑即 exit 0。属 Xcode
-    构建服务状态问题，与本脚本改动无关。
+- **Build script fix (2026-10-29, commit `fda899b`)**: fixed "failed to fetch the
+  latest Lilu version number (GitHub API unreachable or rate-limited?)". The root
+  cause was not the network but a wrong premise in the dependency check — the
+  `Lilu.kext` / `VirtualSMC.kext` at the repo root are gitignored **relative
+  symlinks** pointing outside the repo at `../sdk`; once the links are lost,
+  `prepare_lilu`'s existence check finds nothing, jumps straight to the
+  networked-download branch and calls `die`, even though the machine does have usable
+  prebuilt dependencies.
+  - Added `link_local_sdk_dep()`: when `../sdk/<name>` exists but the in-repo link is
+    missing, it creates the same-named relative symlink inside the repo; **a broken
+    symlink (target already deleted) is `rm -f`'d before being recreated** —
+    otherwise `-e` fails but `-L` matches, the link is kept as-is, the check falls
+    back to the networked branch again, and the same error reappears.
+  - `prepare_virtual_smc()` gained a second qualifying condition: the prebuilt kext
+    layout `VirtualSMC.kext/Contents/Resources/VirtualSMCSDK/kern_vsmcapi.hpp`.
+    Building the kext needs only this one header — `${PROJECT_DIR}/VirtualSMC` in
+    pbxproj is just a redundant search path, and its absence does not affect the
+    build.
+  - `prepare_lilu()` distinguishes symlinks from directories when deleting: `rm -f`
+    for a symlink, `rm -rf` for a directory, so as not to accidentally delete
+    `../sdk/Lilu.kext` outside the repo.
+  - **CI behaviour unchanged**: CI has no `../sdk`, so `link_local_sdk_dep` is a
+    no-op and the existing download / clone path is still used.
+  - Incidental record (not caused by this change): after clearing DerivedData, the
+  first build once reported `XCBuildData/build.db: disk I/O error`, accompanied by a
+  build service internal inconsistency; after `killall XCBBuildService` the rerun
+  exits 0. This is an Xcode build service state problem, unrelated to this script
+  change.
 
 ### File: AMDRyzenCPUPowerManagement/SuperIO/ISSuperIOIT86XXEFamily.cpp
 ### File: AMDRyzenCPUPowerManagement/SuperIO/ISSuperIONCT67XXFamily.cpp
 ### File: AMDRyzenCPUPowerManagement/SuperIO/ISSuperIONCT668X.cpp
-- **Round 3 M1（2026-10-29）**：三个 SuperIO 家族各 6 处扇区下标边界检查，
-  统一由 `fan > activeFansOnSystem` 改为 `fan < 0 || fan >= activeFansOnSystem` ——
-  原判据是 off-by-one（`fan == activeFansOnSystem` 放行 ⇒ 越界读
-  `kFAN_READABLE_STRS[fan]`），且负下标（`scalarInput` 是 uint64，转 int 可为负）
-  完全不挡。涉及 `getReadableStringForFan` / `getRPMForFan` /
-  `getFanAutoControlMode` / `getFanThrottle` / `overrideFanControl` /
-  `setDefaultFanControl`。
-  - 覆盖的可达路径：selector 92（扇区名，用户态给下标）、
-    selector 95（`overrideFanControl`，负下标会越界写硬件寄存器）。
-  - 对正常路径零影响：App 侧一律按 `0 ..< getNumberOfFans()` 循环，
-    不会取到边界值。
-  - Review verdict: Round 3 CONDITIONAL → M1 已修（见 §十）
+- **Round 3 M1 (2026-10-29)**: the 6 fan-index boundary checks in each of the three
+  SuperIO families were uniformly changed from `fan > activeFansOnSystem` to
+  `fan < 0 || fan >= activeFansOnSystem` — the original criterion was off-by-one
+  (`fan == activeFansOnSystem` was let through ⇒ out-of-bounds read of
+  `kFAN_READABLE_STRS[fan]`), and negative indices (`scalarInput` is a uint64, which
+  can become negative when converted to int) were not blocked at all. This affects
+  `getReadableStringForFan` / `getRPMForFan` / `getFanAutoControlMode` /
+  `getFanThrottle` / `overrideFanControl` / `setDefaultFanControl`.
+  - Reachable paths covered: selector 92 (fan name, index supplied by user space),
+    and selector 95 (`overrideFanControl`, where a negative index causes an
+    out-of-bounds write to a hardware register).
+  - Zero impact on the normal path: the App always loops over `0 ..<
+    getNumberOfFans()`, so it never hits the boundary values.
+  - Review verdict: Round 3 CONDITIONAL → M1 fixed (see §X)

@@ -11,17 +11,20 @@
 
 OSDefineMetaClassAndStructors(AMDRyzenCPUPMUserClient, IOUserClient);
 
-// 0.7.6 (O31): 输出缓冲区长度校验。
+// 0.7.6 (O31): Output buffer length validation.
 //
-// IOExternalMethodArguments::structureOutputSize 在进入 externalMethod() 时是
-// **用户态提供的缓冲区字节数**（MIG external method 的约定），返回时要改成
-// 实际产出的字节数。原来的代码把"想写多少"直接当成"缓冲区有多大"，
-// 用户态只要给一个更小的缓冲区，就能让内核越界写堆 —— 一个用户态可控的
-// 内核堆溢出。
+// IOExternalMethodArguments::structureOutputSize on entry to externalMethod() is
+// the **buffer size in bytes provided by userspace** (the MIG external method
+// convention), and on return it must be changed to the number of bytes actually
+// produced. The original code took "how much I want to write" directly as "how
+// big the buffer is", so userspace only had to supply a smaller buffer to make
+// the kernel write past the end of the heap -- a userspace-controlled kernel heap
+// overflow.
 //
-// 这里统一校验：缓冲区不够就返回 kIOReturnBadArgument，一个字节都不写。
-// （SDK 里的 IOExternalMethodDispatch 是旧版结构，没有内核的
-//  checkStructureOutputSize 辅助函数，所以在这里自行实现同样的检查。）
+// Validate uniformly here: if the buffer is too small, return kIOReturnBadArgument
+// without writing a single byte.
+// (The IOExternalMethodDispatch in the SDK is an older structure without the
+//  kernel's checkStructureOutputSize helper, so the same check is implemented here.)
 static inline bool checkOutputSize(IOExternalMethodArguments *arguments, uint32_t requiredBytes){
     if(arguments == NULL || arguments->structureOutput == NULL) return false;
     if(arguments->structureOutputSize < requiredBytes) return false;
@@ -29,10 +32,11 @@ static inline bool checkOutputSize(IOExternalMethodArguments *arguments, uint32_
     return true;
 }
 
-// 0.7.6 (O31 同类): 标量输出同样要校验。
-// scalarOutputCount 进入时是用户态提供的标量个数（UInt64 为单位），
-// scalarOutput 是用户态给的缓冲区指针。指针为 NULL 时写进去就是内核空指针写
-// —— 同样是用户态可触发的内核 panic。
+// 0.7.6 (O31 kind): Scalar output must be validated as well.
+// scalarOutputCount on entry is the number of scalars provided by userspace (in
+// UInt64 units), and scalarOutput is the buffer pointer given by userspace. When
+// the pointer is NULL, writing through it is a kernel NULL pointer write --
+// likewise a kernel panic triggerable from userspace.
 static inline bool checkScalarOutput(IOExternalMethodArguments *arguments, uint32_t count){
     if(arguments == NULL) return false;
     if(count == 0) return true;
@@ -105,8 +109,10 @@ bool AMDRyzenCPUPMUserClient::hasPrivilege(){
              taskProcessBinaryName);
     
     unsigned int rf = 0;
-    // 0.7.6: 弹窗通道不可用时（kunc_alert == nullptr）不能问用户 ⇒ 拒绝。
-    // 以前这里无条件解引用空指针，用户态一次调用就能把内核带崩。
+    // 0.7.6: When the alert channel is unavailable (kunc_alert == nullptr) the
+    // user cannot be asked => deny.
+    // This used to dereference a NULL pointer unconditionally; a single call
+    // from userspace could crash the kernel.
     if(!fProvider->presentAlert("AMDRyzenCPUPowerManagement", buf,
                                 "Deny", "Until Process Terminate", "Once", &rf)){
         return false;
@@ -137,8 +143,10 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
                  "Kext alert detected: %d",
                  fProvider->kextloadAlerts);
         
-        // 0.7.6: 弹窗不可用时降级为日志（presentAlert 内部已打印），
-        // 并清掉计数，避免每次调用都刷一遍。弹窗可用时保持原行为。
+        // 0.7.6: When the alert dialog is unavailable, degrade gracefully to a
+        // log message (already printed inside presentAlert), and clear the
+        // counter so every call does not re-spam it. Keep the original behavior
+        // when the alert dialog is available.
         if(!fProvider->presentAlert("AMDRyzenCPUPowerManagement", buf,
                                     "Ok", "Ok and Clear Alert", "WTF?", &rf)){
             fProvider->kextloadAlerts = 0;
@@ -257,8 +265,9 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
 
             float *dataOut = (float*) arguments->structureOutput;
             
-            // 0.7.6: 除零保护。物理核数为 0 时整数除法会触发 #DE，
-            // 直接把内核带崩（用户态一次调用即可触发）。
+            // 0.7.6: Division by zero protection. When the physical core count
+            // is 0, the integer division would raise #DE and crash the kernel
+            // directly (a single call from userspace is enough to trigger it).
             if(fProvider->totalNumberOfPhysicalCores == 0){
                 arguments->scalarOutputCount = 0;
                 arguments->structureOutputSize = 0;
@@ -522,28 +531,33 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             if(arguments->scalarInputCount != 1)
                 return kIOReturnBadArgument;
                 
-            // 0.7.6 (Round 3 残留, O31 同类): 扇区下标是用户态给的，必须先做
-            // 范围校验再拿去索引。原实现直接把它交给 getReadableStringForFan()，
-            // 而那边的边界检查是 `fan > activeFansOnSystem`（off-by-one），
-            // 于是：
-            //   - 下标 == 风扇数 ⇒ kFAN_READABLE_STRS[fan] 越界读 ⇒ 读到相邻
-            //     内存里的野指针 ⇒ strlen(野指针) ⇒ 内核 panic；
-            //   - 下标 > 风扇数  ⇒ 返回 nullptr ⇒ strlen(nullptr) ⇒ 内核 panic；
-            //   - 负下标（scalarInput 是 uint64，转 int 可为负）⇒ 越界读。
-            // 三条都是用户态可触发的内核 panic。
+            // 0.7.6 (Round 3 leftover, O31 kind): The fan index comes from userspace
+            // and must be range-checked before being used as an index. The
+            // original implementation passed it straight to
+            // getReadableStringForFan(), whose bounds check is
+            // `fan > activeFansOnSystem` (off-by-one), so:
+            //   - index == fan count => kFAN_READABLE_STRS[fan] reads out of
+            //     bounds => reads a wild pointer from adjacent memory =>
+            //     strlen(wild pointer) => kernel panic;
+            //   - index > fan count  => returns nullptr => strlen(nullptr) =>
+            //     kernel panic;
+            //   - negative index (scalarInput is uint64 and may be negative when
+            //     converted to int) => out of bounds read.
+            // All three are kernel panics triggerable from userspace.
             int fanIndex = (int)arguments->scalarInput[0];
             if(fanIndex < 0 || fanIndex >= fProvider->superIO->getNumberOfFans())
                 return kIOReturnBadArgument;
             
             const char *str = fProvider->superIO->getReadableStringForFan(fanIndex);
-            // getReadableStringForFan() 对未知下标返回 nullptr，strlen(nullptr)
-            // 会 panic，所以这里必须再挡一道。
+            // getReadableStringForFan() returns nullptr for an unknown index,
+            // and strlen(nullptr) would panic, so one more guard is needed here.
             if(str == NULL)
                 return kIOReturnBadArgument;
             
-            // 0.7.6 (O31): 连 NUL 结束符一起写。原来的 strcpy 只拷 strlen
-            // 字节、不带 NUL，调用方按 C 字符串读会读到缓冲区之外。
-            // 需要的容量因此是 strlen+1。
+            // 0.7.6 (O31): Write the NUL terminator as well. The original strcpy
+            // only copied strlen bytes without the NUL, so a caller reading it as
+            // a C string would read past the end of the buffer.
+            // The required capacity is therefore strlen+1.
             uint32_t strLen = (uint32_t)strlen(str);
             if(!checkOutputSize(arguments, strLen + 1)) return kIOReturnBadArgument;
             

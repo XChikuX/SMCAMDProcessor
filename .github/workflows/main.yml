@@ -19,7 +19,7 @@ jobs:
         with:
           submodules: "recursive"
 
-      # 依赖准备(MacKernelSDK 子模块 / Lilu.kext / VirtualSMC)与打包均由脚本内建
+      # Dependency preparation (MacKernelSDK submodule / Lilu.kext / VirtualSMC) and packaging are built into the script
       - name: Build and Package
         run: ./Scripts/build.sh --clean
 

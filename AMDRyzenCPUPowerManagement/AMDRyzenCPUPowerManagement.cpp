@@ -16,28 +16,38 @@ static constexpr const struct tctl_offset tctl_offset_table[] = {
 bool ADDPR(debugEnabled) = false;
 uint32_t ADDPR(debugPrintDelay) = 0;
 
-// 0.7.6: 符号查找的最大**重试**次数（不含首次查找 ⇒ 总共 21 次查找）。
-// 以前是无限重试：符号一旦不存在（未来的 macOS、符号表变化、符号被裁剪），
-// kext 会永远卡在 init() 里，服务永远不发布 —— 表现为"某个 kext 不见了"。
-// 0.7.6 (Round 2 F5)：从"无限重试（每次 2 ms）"收紧到有上限。
-// 0.7.6 (Round 3 m1)：原注释写"每次间隔 1 s ⇒ 上限约 20 s"，与实现不符 ——
-// 本常量的单位是**毫秒**，实际总等待只有 ≈ 20 ms。这里按 20 ms 而不是 20 s：
-// _wrmsr_carefully 是内核静态符号表里的符号，要么存在要么不存在，
-// 不存在时不会"晚点出现"，多等毫无意义，只会把开机拖长
-// （macOS 新版本删掉该私有符号时，每次开机都要白等 20 s）。
+// 0.7.6: Maximum number of **retries** for symbol lookup (excluding the first
+// lookup => 21 lookups in total).
+// It used to retry infinitely: once a symbol does not exist (a future macOS, a
+// changed symbol table, a symbol being stripped), the kext would hang in init()
+// forever and the service would never be published -- it looks like "some kext
+// disappeared".
+// 0.7.6 (Round 2 F5): tightened from "infinite retries (2 ms each)" to a bounded
+// number.
+// 0.7.6 (Round 3 m1): the original comment said "1 s per attempt => about 20 s
+// upper bound", which did not match the implementation --
+// the unit of this constant is **milliseconds**, so the actual total wait is
+// only ~20 ms. Use 20 ms rather than 20 s here:
+// _wrmsr_carefully is a symbol in the kernel's static symbol table; it either
+// exists or it does not, and when it does not exist it will not "show up later",
+// so waiting longer is pointless and only slows down boot
+// (when a new macOS version drops this private symbol, every boot waits 20 s
+// for nothing).
 static constexpr uint32_t kSymbolLookupMaxAttempts = 20;
 static constexpr uint32_t kSymbolLookupRetryDelayMs = 1;
 
-// 0.7.6: HWCR 初始化的每 CPU 重试预算（每次唤醒重置）。
-// 唤醒路径上的重试必须有界：一个永久读失败的 HWCR 否则会在每个 tick 的
-// 无中断屏障里反复读+写，暴露窗口没有终点。
+// 0.7.6: Per-CPU retry budget for HWCR initialization (reset on every wake).
+// Retries on the wake path must be bounded: an HWCR that permanently fails to
+// read would otherwise be read+written over and over in the interrupt-disabled
+// barrier of every tick, with no end to the exposure window.
 static constexpr uint8_t PMRYZEN_HWCR_RETRY_BUDGET = 20;
 
 
 extern "C"{
-// 0.7.6 (T8 / O26): 返回 1 = 写成功，0 = 失败。
-// 返回类型是 int 而不是 bool —— 头文件是 C 可见的，C 的 _Bool 与 C++ 的
-// bool 不是同一个类型，extern "C" 链接下用 int 才没有 ABI 歧义。
+// 0.7.6 (T8 / O26): Returns 1 = write succeeded, 0 = failed.
+// The return type is int rather than bool -- the header is C-visible, and C's
+// _Bool and C++'s bool are not the same type, so under extern "C" linkage int
+// is the only choice free of ABI ambiguity.
 int pmRyzen_wrmsr_safe(void *handle, uint32_t addr, uint64_t value){
     return static_cast<AMDRyzenCPUPowerManagement*>(handle)->write_msr(addr, value) ? 1 : 0;
 }
@@ -49,8 +59,10 @@ uint64_t pmRyzen_rdmsr_safe(void *handle, uint32_t addr){
 }
 
 pmRyzen_symtable_t pmRyzen_symtable={0};
-// 0.7.6: pmRyzen_symtable_ready 已删除 —— 它只写不读（等待它的循环早已被
-// 注释掉），留着只会误导下一个人以为还有同步点。
+// 0.7.6: pmRyzen_symtable_ready has been removed -- it was written but never
+// read (the loop that waited for it was commented out long ago), and keeping it
+// would only mislead the next person into thinking there is still a
+// synchronization point.
 
 }
 
@@ -61,8 +73,10 @@ bool AMDRyzenCPUPowerManagement::init(OSDictionary *dictionary){
     
     IOLog("AMDCPUSupport::enter dlinking..\n");
     
-    // 0.7.6: 查找必须有上限。超限后不再等待 —— write_msr() 自带裸 wrmsr64
-    // 兜底路径（见 write_msr），服务可以照常发布，只是失去"安全写"能力。
+    // 0.7.6: The lookup must be bounded. After the limit is reached we stop
+    // waiting -- write_msr() has a bare wrmsr64 fallback path (see write_msr),
+    // so the service can still be published as usual, it just loses the
+    // "safe write" capability.
     uint32_t lookupAttempts = 0;
     
 retry:
@@ -70,17 +84,22 @@ retry:
     pmRyzen_symtable._wrmsr_carefully = lookup_symbol("_wrmsr_carefully");
     
     if(!pmRyzen_symtable._wrmsr_carefully){
-        // 0.7.6 (Round 2 F5): kextloadAlerts 只在首次失败时自增一次。
-        // 原来每轮重试都 ++，用户看到的弹窗会变成 "Kext alert detected: 21"
-        // —— 语义失真（那不是 21 个告警，是同一个告警被重试了很多次）。
+        // 0.7.6 (Round 2 F5): kextloadAlerts is incremented only once, on the
+        // first failure.
+        // Originally every retry round did ++, so the alert dialog the user sees
+        // would read "Kext alert detected: 21"
+        // -- a semantic distortion (that is not 21 alerts, it is one alert retried
+        // many times).
         if(lookupAttempts == 0) kextloadAlerts++;
         if(lookupAttempts++ < kSymbolLookupMaxAttempts){
             IOSleep(kSymbolLookupRetryDelayMs);
             goto retry;
         }
-        // 0.7.6 (Round 3 m1): 日志同时给出实际查找次数与重试上限 ——
-        // 循环是"先判断再自增"，退出时 lookupAttempts = 上限 + 1，
-        // 只打印其中一个数字会让人对不上代码。
+        // 0.7.6 (Round 3 m1): The log prints both the actual number of lookups
+        // and the retry limit --
+        // the loop is "test first, then increment", so on exit
+        // lookupAttempts = limit + 1; printing only one of the two numbers
+        // would make the log not match the code.
         IOLog("AMDCPUSupport::init WARN: _wrmsr_carefully not found after %u attempt(s) "
               "(max retries %u), falling back to unsafe wrmsr64\n",
               lookupAttempts, kSymbolLookupMaxAttempts);
@@ -209,10 +228,13 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
 
                 uint32_t cpu_num = cpu_number();
 
-                // 0.7.6 (Round 2 F1): cpu_number() 在超过 64 个逻辑核的机器上
-                // 可以 >= CPUInfo::MaxCpus，而下面所有 per-CPU 数组都是
-                // 定长 64 项。直接拿它当下标就是越界写 —— 而且发生在全核
-                // 关中断屏障内（内存损坏 + 整机死锁）。越界的核直接跳过。
+                // 0.7.6 (Round 2 F1): On machines with more than 64 logical
+                // cores, cpu_number() can be >= CPUInfo::MaxCpus, while all the
+                // per-CPU arrays below are fixed-size 64-entry arrays. Using it
+                // directly as an index is an out-of-bounds write -- and it
+                // happens inside the all-core interrupt-disabled barrier (memory
+                // corruption + whole-machine deadlock). Out-of-bounds cores are
+                // skipped.
                 if(cpu_num >= CPUInfo::MaxCpus) return;
 
                 uint64_t hwConfig;
@@ -221,9 +243,11 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
                 // retried by the regular timer tick below, so the init is not
                 // lost for this wake cycle.
                 //
-                // 0.7.6: 每次唤醒重置该 CPU 的重试预算 —— 唤醒路径上的重试
-                // 次数必须有界，否则一次永久性读失败会在每个 tick（50–1200 ms）
-                // 的无中断屏障里反复做一次读 + 一次写，直到天荒地老。
+                // 0.7.6: Reset this CPU's retry budget on every wake -- the number
+                // of retries on the wake path must be bounded, otherwise a single
+                // permanent read failure would do one read + one write over and
+                // over in the interrupt-disabled barrier of every tick (50-1200
+                // ms), forever.
                 provider->hwcrInitRetryLeft[cpu_num] = PMRYZEN_HWCR_RETRY_BUDGET;
                 
                 if(provider->read_msr(kMSR_HWCR, &hwConfig)){
@@ -247,8 +271,9 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
 
                 if(!pmRyzen_cpu_primary_in_core(cpu_num)) return;
                 uint32_t physicalRaw = pmRyzen_cpu_phys_num(cpu_num);
-                // 0.7.6 (Round 2 F1): 物理核下标同样可能超出定长数组
-                // （>64 物理核的机器上 pcore_num 可达 255）。
+                // 0.7.6 (Round 2 F1): The physical core index can likewise exceed
+                // the fixed-size arrays
+                // (on machines with >64 physical cores, pcore_num can reach 255).
                 if(physicalRaw >= CPUInfo::MaxCpus) return;
                 uint8_t physical = (uint8_t)physicalRaw;
 
@@ -300,8 +325,9 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
             auto provider = static_cast<AMDRyzenCPUPowerManagement*>(obj);
             uint32_t cpu_num = cpu_number();
 
-            // 0.7.6 (Round 2 F1): per-CPU 数组都是定长 64 项，
-            // cpu_number() 在 >64 逻辑核的机器上可以越界 —— 越界的核跳过。
+            // 0.7.6 (Round 2 F1): The per-CPU arrays are fixed-size 64-entry
+            // arrays, and on machines with >64 logical cores cpu_number() can go
+            // out of bounds -- out-of-bounds cores are skipped.
             if(cpu_num >= CPUInfo::MaxCpus) return;
 
             // 0.7.5: retry the HWCR init on CPUs where the read or write
@@ -309,9 +335,11 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
             // no cross-CPU race. The master CPU also retries a failed P-state
             // table dump so a transient read failure is not silently final.
             //
-            // 0.7.6: 重试次数现在有界（每 CPU 一个预算，唤醒时重置）。
-            // 以前是无界的：一个永久读失败的 HWCR 会让每个 tick 都在
-            // 无中断屏障里做一次读 + 一次写，永远下去。
+            // 0.7.6: The retry count is now bounded (one budget per CPU, reset
+            // on wake).
+            // It used to be unbounded: an HWCR that permanently fails to read
+            // would make every tick do one read + one write inside the
+            // interrupt-disabled barrier, forever.
             if(provider->hwcrInitPending[cpu_num]){
                 if(provider->hwcrInitRetryLeft[cpu_num] > 0){
                     provider->hwcrInitRetryLeft[cpu_num]--;
@@ -332,10 +360,12 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
                 if(provider->pstateDumpRetryLeft > 0){
                     provider->pstateDumpRetryLeft--;
                     provider->pstateDumpPending = !provider->dumpPstate(nullptr, false);
-                    // 0.7.6: 屏障内不做 IOLog —— IOLog 会取全局日志锁，
-                    // 而这里所有核都关着中断（XNU 还会 assert
-                    // "IOLog called with interrupts disabled"）。
-                    // 这里只置标志，由屏障外的调用方打印。
+                    // 0.7.6: No IOLog inside the barrier -- IOLog takes the global
+                    // log lock, and here every core has interrupts disabled (XNU
+                    // also asserts
+                    // "IOLog called with interrupts disabled").
+                    // Only the flag is set here; the caller outside the barrier
+                    // does the printing.
                     if(provider->pstateDumpPending && provider->pstateDumpRetryLeft == 0)
                         provider->pstateDumpRetryExhausted = true;
                 }
@@ -346,7 +376,7 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
             // Ignore hyper-threaded cores
             if(!pmRyzen_cpu_primary_in_core(cpu_num)) return;
             uint32_t physicalRaw = pmRyzen_cpu_phys_num(cpu_num);
-            // 0.7.6 (Round 2 F1): 物理核下标钳位（同上）。
+            // 0.7.6 (Round 2 F1): Clamp the physical core index (as above).
             if(physicalRaw >= CPUInfo::MaxCpus) return;
             uint8_t physical = (uint8_t)physicalRaw;
 
@@ -355,9 +385,11 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
 
         }, provider);
         
-        // 0.7.6: 屏障外的报告点。屏障内所有核都关着中断，IOLog 会取全局
-        // 日志锁（XNU 还会 assert "IOLog called with interrupts disabled"），
-        // 因此重试耗尽的消息必须在这里打印，而不是在屏障内。
+        // 0.7.6: The reporting point outside the barrier. Inside the barrier
+        // every core has interrupts disabled and IOLog takes the global log lock
+        // (XNU also asserts "IOLog called with interrupts disabled"), so the
+        // "retries exhausted" message must be printed here, not inside the
+        // barrier.
         if(provider->pstateDumpRetryExhausted){
             provider->pstateDumpRetryExhausted = false;
             if (ADDPR(debugEnabled))
@@ -404,13 +436,16 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
     
     lastUpdateTime = getCurrentTimeNs();
     pwrLastTSC = rdtsc64();
-    // 0.7.6 (T8 / Round 4 M1): 播种能量基线。
-    // lastUpdateEnergyValue 此前从未被播种 ⇒ 第一次采样时 delta = 整个
-    // RAPL 计数器（自 boot 起累积），而分母只有 ~50 ms ⇒ 开机后第一个功率
-    // 读数是数千瓦量级的假尖峰。这个尖峰会直接出现在 -amdpdbg 的双值
-    // 对照日志的第一行里（污染 Q1 计划的那一周对照），也会被 App 与
-    // VirtualSMC 读到一个采样周期。
-    // 复用 O24 已经引入的机制：第一次采样只建基线、不产出读数。
+    // 0.7.6 (T8 / Round 4 M1): Seed the energy baseline.
+    // lastUpdateEnergyValue was never seeded before => on the first sample
+    // delta = the entire RAPL counter (accumulated since boot), while the
+    // denominator is only ~50 ms => the first power reading after boot is a
+    // false spike of thousands of watts. This spike shows up directly on the
+    // first line of the -amdpdbg dual-value comparison log (polluting the
+    // one-week comparison planned for Q1), and it is also read by the App and
+    // VirtualSMC for one sampling period.
+    // Reuse the mechanism already introduced by O24: the first sample only
+    // establishes the baseline and produces no reading.
     pwrNeedRebaseline = true;
     workLoop->addEventSource(timerEvent_main);
     workLoop->addEventSource(timerEvent_tempe);
@@ -465,9 +500,10 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     IOLog("AMDCPUSupport::start Family %02Xh, Model %02Xh\n", cpuFamily, cpuModel);
     
     CPUInfo::getCpuid(0x80000005, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
-    // 0.7.6: 复制粘贴错误修正。CPUID Fn80000005: ECX[31:24] = L1 数据缓存
-    // 每核容量(KB)，EDX[31:24] = L1 指令缓存每核容量(KB)。原来把 ECX 加了
-    // 两次（数据缓存翻倍、指令缓存丢失），启动日志里的 L1 容量是错的。
+    // 0.7.6: Copy-paste error fix. CPUID Fn80000005: ECX[31:24] = L1 data cache
+    // per-core capacity (KB), EDX[31:24] = L1 instruction cache per-core capacity
+    // (KB). The original added ECX twice (data cache doubled, instruction cache
+    // lost), so the L1 capacity in the boot log was wrong.
     cpuCacheL1_perCore = (cpuid_ecx >> 24) + (cpuid_edx >> 24);
     
     
@@ -506,9 +542,12 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     }
     
     uint64_t rapl = 0;
-    // 0.7.6 (Round 2 P2): 原来是 panic() —— start() 路径上的内核 panic。
-    // 与"缺失即降级"的原则冲突：读不到 RAPL 单位只影响包级功率读数，
-    // 不该把整台机器带走。降级为"功率测量不可用"（updatePackageEnergy 跳过）。
+    // 0.7.6 (Round 2 P2): It used to be panic() -- a kernel panic on the start()
+    // path.
+    // This conflicts with the "missing means degrade gracefully" principle: being
+    // unable to read the RAPL unit only affects the package-level power reading
+    // and should not take the whole machine down. Degrade gracefully to "power
+    // measurement unavailable" (updatePackageEnergy is skipped).
     if(!read_msr(kMSR_RAPL_PWR_UNIT, &rapl)){
         IOLog("AMDCPUSupport::start WARN: unable to read power unit, "
               "package power measurement disabled\n");
@@ -517,9 +556,9 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
         raplValid = true;
     }
     
-    // AMD MSRC001_0299 (RAPL Power Unit) 的位域：
+    // Bit layout of AMD MSRC001_0299 (RAPL Power Unit):
     //   TU [19:16] / ESU [12:8] / PU [3:0]
-    // 下面的掩码与该布局一致（ESU 5 位、TU 4 位）。
+    // The masks below match that layout (ESU 5 bits, TU 4 bits).
     pwrTimeUnit = pow((double)0.5, (double)((rapl >> 16) & 0xf));
     pwrEnergyUnit = pow((double)0.5, (double)((rapl >> 8) & 0x1f));
 //    IOLog("a %lld\n", (long long)(pwrTimeUnit * 10000000000));
@@ -543,8 +582,9 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
         return false;
     }
     
-// 0.7.6: 原来这里有一个等待 pmRyzen_symtable_ready 的死循环。
-// 该变量只写不读（等待它的代码早已被注释掉），已随清理一并删除。
+// 0.7.6: There used to be a dead loop here waiting for pmRyzen_symtable_ready.
+// That variable was written but never read (the code waiting for it was
+// commented out long ago), so it was removed together with the cleanup.
     
     void *safe_wrmsr = pmRyzen_symtable._wrmsr_carefully;
     if(!safe_wrmsr){
@@ -568,12 +608,15 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
         IOLog("AMDCPUSupport::start WARN: Can't find _cpu_to_processor\n");
     }
 
-    // 0.7.6: _tscFreq 是一个指向内核变量的指针。符号缺失时直接解引用
-    // 会在启动阶段把内核带崩（start() 里的空指针解引用）。
-    // 现在缺失时保留默认值并关闭依赖它的包级功率测量。
-    // 0.7.6 (Round 4 M5): **符号存在不等于值有效** —— xnuTSCFreq == 0 时
-    // updatePackageEnergy() 里的 seconds 会是 +inf，除出来是 0 W（静默失真）。
-    // 值无效就当作"频率不可用"。
+    // 0.7.6: _tscFreq is a pointer to a kernel variable. Dereferencing it
+    // directly when the symbol is missing would crash the kernel during boot
+    // (a NULL pointer dereference in start()).
+    // When it is missing, keep the default value and disable the
+    // package-level power measurement that depends on it.
+    // 0.7.6 (Round 4 M5): **A symbol existing does not mean its value is
+    // valid** -- when xnuTSCFreq == 0 the seconds in updatePackageEnergy()
+    // would be +inf, and dividing gives 0 W (silent distortion).
+    // Treat an invalid value as "frequency unavailable".
     if(pmRyzen_symtable._tscFreq){
         xnuTSCFreq = *((uint64_t*)pmRyzen_symtable._tscFreq);
         tscFreqValid = (xnuTSCFreq > 0);
@@ -583,14 +626,17 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
         IOLog("AMDCPUSupport::start WARN: Can't find _tscFreq, package power measurement disabled\n");
     }
 
-    // 0.7.6 (T8 / O26): 把 -amdpdbg 开关同步到 PM 侧（C 文件拿不到
-    // provider 的 ADDPR(debugEnabled)）。必须在 pmRyzen_init() 之前 ——
-    // 开机改写固件 P1 定义的日志要用它门控。
+    // 0.7.6 (T8 / O26): Sync the -amdpdbg switch to the PM side (the C file
+    // cannot reach the provider's ADDPR(debugEnabled)). It must happen before
+    // pmRyzen_init() --
+    // the logging defined by rewriting the firmware P1 at boot is gated by it.
     pmRyzen_debug_enabled = ADDPR(debugEnabled) ? 1 : 0;
 
-    // 0.7.6: pmRyzen_init() 失败（PM 相关符号缺失）时不能继续发布服务：
-    // 带着 0 个物理核发布出去，用户态的 logical/physical 除法会直接
-    // 把内核带崩（整数除零）。这里让 start() 失败，App 会提示 kext 未加载。
+    // 0.7.6: The service must not be published when pmRyzen_init() fails (PM
+    // related symbols are missing):
+    // publishing it with 0 physical cores makes the userspace logical/physical
+    // division crash the kernel directly (integer division by zero). Here start()
+    // fails instead, and the App reports that the kext is not loaded.
     if(!pmRyzen_init(this)){
         IOLog("AMDCPUSupport::start failed: PM registration unavailable\n");
         return false;
@@ -603,9 +649,11 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
        || totalNumberOfPhysicalCores > CPUInfo::MaxCpus){
         IOLog("AMDCPUSupport::start failed: bad CPU topology (%u physical / %u logical)\n",
               totalNumberOfPhysicalCores, totalNumberOfLogicalCores);
-        // 0.7.6 (Round 2 F7): pmRyzen_init() 此时已经注册过 pmDispatch。
-        // 直接返回 false 会让 XNU 侧残留 pmRyzen_machine_idle 回调
-        // （指向一个 pmRyzen_cpus[] 全零的半初始化对象）⇒ 显式注销。
+        // 0.7.6 (Round 2 F7): pmRyzen_init() has already registered pmDispatch at
+        // this point.
+        // Returning false directly would leave a stale pmRyzen_machine_idle
+        // callback on the XNU side (pointing at a half-initialized object whose
+        // pmRyzen_cpus[] is all zeros) => unregister it explicitly.
         pmRyzen_stop();
         return false;
     }
@@ -616,7 +664,7 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     workLoop = IOWorkLoop::workLoop();
     initWorkLoop();
 
-	// 初始化时是否关闭CPB
+	// Whether to disable CPB at init time
     uint8_t customValue = 0;
     OSNumber *arg;
     arg = OSDynamicCast(OSNumber, getProperty("CPBStatus"));
@@ -630,7 +678,8 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     // setCPBState() write below fails, restoreWakeState() retries applying
     // this value on the next wake.
     sleepState.cpb = customValue>=1;
-    // 实际用到的其实并不是频率值，而是psate列表中的序号
+    // What is actually used here is not the frequency value but the index into
+    // the pstate list
     arg = OSDynamicCast(OSNumber, getProperty("SpeedID"));
     if(arg==NULL){
         customValue = 0;
@@ -642,7 +691,7 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     provider->joinPMtree(this);
     registerPowerDriver(this, powerStates, kNrOfPowerStates);
   
-    // 设置了自定义频率并且关闭了cpb
+    // A custom frequency has been set and cpb has been disabled
     if(!sleepState.cpb) {
         if(!setCPBState(sleepState.cpb) && ADDPR(debugEnabled))
             IOLog("AMDCPUSupport::start: failed to apply CPBStatus property\n");
@@ -717,16 +766,21 @@ IOReturn AMDRyzenCPUPowerManagement::setPowerState(unsigned long powerStateOrdin
         wakePstateRestorePending = true;
         wakePstateVerifyPending = false;
         wakePstateSkipInitDump = true;
-        // 0.7.6 (T8 / O24): 置"需要重建能量基线"标志。
-        // S3 之后 RAPL 计数器可能从 0 重新开始，唤醒后与睡眠前的基线相减
-        // 会得到巨大 delta ⇒ 第一个功率读数出现巨大尖峰。
+        // 0.7.6 (T8 / O24): Set the "energy baseline needs rebuilding" flag.
+        // After S3 the RAPL counter may restart from 0, and subtracting the
+        // pre-sleep baseline after waking gives a huge delta => the first power
+        // reading shows a huge spike.
         //
-        // 0.7.6 (Round 4 M3): 置位点放在**唤醒**分支而不是睡眠分支 ——
-        // 此刻工作循环仍是 disabled 的，不可能有 tick 抢先消费掉这个标志。
-        // 放在睡眠分支时，工作循环线程若正好在 updatePackageEnergy() 里，
-        // PM 线程写入的 true 会被它清成 false ⇒ 标志丢失 ⇒ 尖峰照旧出现
-        // （窗口 ~µs / tick 50~1200 ms，概率约 1e-6/次睡眠，但后果正是
-        // O24 要消除的症状）。
+        // 0.7.6 (Round 4 M3): The set point is placed in the **wake** branch
+        // rather than the sleep branch --
+        // the work loop is still disabled at that moment, so no tick can
+        // consume the flag first.
+        // If it were placed in the sleep branch, the work loop thread could be
+        // inside updatePackageEnergy() at that moment, and the true written by
+        // the PM thread would be cleared to false by it => the flag is lost =>
+        // the spike still appears
+        // (window ~us / tick 50-1200 ms, probability about 1e-6 per sleep, but
+        // the consequence is exactly the symptom O24 is meant to eliminate).
         pwrNeedRebaseline = true;
         resumeWorkLoop();
     }
@@ -775,24 +829,31 @@ bool AMDRyzenCPUPowerManagement::write_msr(uint32_t addr, uint64_t value){
     return true;
 }
 
-// 0.7.6: 统一告警入口。
+// 0.7.6: Unified alert entry point.
 //
-// kunc_alert 在 _KUNCUserNotificationDisplayAlert 解析失败时保持 nullptr。
-// 以前的 UserClient 在 hasPrivilege() 与 externalMethod() 里各有一处
-// 无条件解引用（(*(fProvider->kunc_alert))(...)）——
-// 与 cpp:50 的 kextloadAlerts++（符号缺失时每轮自增）组合后，
-// 用户态的第一次调用就能把内核带崩。
+// kunc_alert stays nullptr when _KUNCUserNotificationDisplayAlert fails to
+// resolve.
+// The old UserClient had one unconditional dereference each in hasPrivilege()
+// and externalMethod() ((*(fProvider->kunc_alert))(...)) --
+// combined with the kextloadAlerts++ at cpp:50 (incremented once per round
+// when the symbol is missing),
+// the very first call from userspace could crash the kernel.
 //
-// 现在统一在这里判空：
-//   - 弹窗可用：显示弹窗，response 有效，返回 true；
-//   - 弹窗不可用：降级为 IOLog，response 置 0，返回 false。
-//     "没问到用户" 绝不能被当成 "用户同意了" —— 调用方必须自行降级。
+// The null check is now done uniformly here:
+//   - alert dialog available: show the dialog, response is valid, return true;
+//   - alert dialog unavailable: degrade gracefully to IOLog, response is set to
+//     0, return false.
+//     "The user was not asked" must never be treated as "the user agreed" --
+//     the caller must degrade gracefully on its own.
 bool AMDRyzenCPUPowerManagement::presentAlert(const char *title, const char *body,
                                                const char *btn1, const char *btn2, const char *btn3,
                                                unsigned int *response){
-    // 0.7.6 (Round 2 F4): 哨兵值用 UINT_MAX 而不是 0 —— 0 是一个**合法的按钮下标**
-    // （CFUserNotification 的 default 按钮）。用 0 当"没问到用户"的话，
-    // 任何忽略 bool 返回值的调用方都会把"没问"误读成"用户按了默认键"。
+    // 0.7.6 (Round 2 F4): The sentinel value is UINT_MAX rather than 0 -- 0 is
+    // a **legitimate button index**
+    // (the default button of CFUserNotification). If 0 is used to mean "the
+    // user was not asked",
+    // any caller that ignores the bool return value will misread "not asked" as
+    // "the user pressed the default button".
     if(response) *response = UINT_MAX;
     
     if(!kunc_alert){
@@ -812,9 +873,11 @@ void AMDRyzenCPUPowerManagement::registerRequest(){
     timeOfLastMissedRequest = now;
 }
 
-// 0.7.6: updateClockSpeed() 已删除 —— 它没有任何调用点（死代码）。
-// effFreq_perCore 由 calculateEffectiveFrequency()（APERF/MPERF 差值）维护，
-// 不再由 P-state 状态寄存器推导。
+// 0.7.6: updateClockSpeed() has been removed -- it had no call sites at all
+// (dead code).
+// effFreq_perCore is maintained by calculateEffectiveFrequency() (the
+// APERF/MPERF difference),
+// and is no longer derived from the P-state status registers.
 
 void AMDRyzenCPUPowerManagement::calculateEffectiveFrequency(uint8_t physical){
     
@@ -1026,19 +1089,25 @@ void AMDRyzenCPUPowerManagement::updatePackageTemp(){
 
 void AMDRyzenCPUPowerManagement::updatePackageEnergy(){
     
-    // 0.7.6: _tscFreq 缺失时 xnuTSCFreq 是默认值（1），除出来的"秒"是
-    // 垃圾值，功率读数毫无意义。这种情况下干脆不更新，保留上一次读数。
-    // RAPL 单位寄存器读不到时同理（raplValid == false）。
+    // 0.7.6: When _tscFreq is missing, xnuTSCFreq is the default value (1), and
+    // the resulting "seconds" is
+    // garbage, so the power reading is meaningless. In that case simply do not
+    // update, and keep the previous reading.
+    // The same applies when the RAPL unit register cannot be read
+    // (raplValid == false).
     if(!tscFreqValid || !raplValid) return;
     
     uint64_t ctsc = rdtsc64();
 
     uint64_t msr_value_buf = 0;
-    // 0.7.6 (T8 / O12): 检查 read_msr() 的返回值。
-    // 以前失败时 msr_value_buf 保持 0 ⇒ energyValue = 0 ⇒ 走回绕分支 ⇒
-    // delta 变成天文数字 ⇒ 功率读数出现巨大假尖峰（而且基线被写成 0，
-    // 下一次再读又是一次尖峰）。
-    // 失败就跳过本次采样：保留上一次的 uniPackageEnergy，也不动基线。
+    // 0.7.6 (T8 / O12): Check the return value of read_msr().
+    // Previously, on failure msr_value_buf stayed 0 => energyValue = 0 => the
+    // wraparound branch was taken =>
+    // delta became an astronomical number => a huge false spike appeared in the
+    // power reading (and the baseline was written as 0,
+    // so reading again gives another spike).
+    // On failure skip this sample: keep the previous uniPackageEnergy and leave
+    // the baseline untouched.
     if(!read_msr(kMSR_PKG_ENERGY_STAT, &msr_value_buf)){
         if(ADDPR(debugEnabled))
             IOLog("AMDCPUSupport::updatePackageEnergy: failed to read RAPL energy, sample skipped\n");
@@ -1047,10 +1116,12 @@ void AMDRyzenCPUPowerManagement::updatePackageEnergy(){
 
     uint32_t energyValue = (uint32_t)(msr_value_buf & 0xffffffff);
 
-    // 0.7.6 (T8 / O24): 睡眠/唤醒后重建基线。
-    // S3 之后 RAPL 计数器可能从 0 重新开始，此时与睡眠前的基线相减会得到
-    // 一个巨大的 delta。重建基线的那一次采样不产出功率值（保留上一次的读数），
-    // 只把基线对齐到当前值。
+    // 0.7.6 (T8 / O24): Rebuild the baseline after sleep/wake.
+    // After S3 the RAPL counter may restart from 0, and subtracting the
+    // pre-sleep baseline at that point gives
+    // a huge delta. The sample that rebuilds the baseline produces no power
+    // value (the previous reading is kept),
+    // and only aligns the baseline with the current value.
     if(pwrNeedRebaseline){
         pwrNeedRebaseline = false;
         lastUpdateEnergyValue = energyValue;
@@ -1060,37 +1131,50 @@ void AMDRyzenCPUPowerManagement::updatePackageEnergy(){
         return;
     }
 
-    // 0.7.6 (T8 / O12): 32 位计数器回绕用无符号自然回绕。
-    // 原来的写法 `UINT32_MAX - lastUpdateEnergyValue` 在真正回绕时
-    // 丢掉了 `1 + energyValue` 这一段。
+    // 0.7.6 (T8 / O12): 32-bit counter wraparound uses unsigned natural
+    // wraparound.
+    // The original expression `UINT32_MAX - lastUpdateEnergyValue` dropped the
+    // `1 + energyValue` segment on a real wraparound.
     uint32_t energyDelta = (uint32_t)(energyValue - lastUpdateEnergyValue);
 
     double seconds = (ctsc - pwrLastTSC) / (double)(xnuTSCFreq);
-    // 0.7.6 (T8 / O24): 零除保护 —— TSC 没前进（两次采样间隔极短）时
-    // seconds 会是 0，除出来是 +inf，对外就是一个无意义的值。
-    // xnuTSCFreq == 0 的情形由 start() 里的 tscFreqValid 一并挡掉
-    // （符号存在不等于值有效，见 Round 4 M5）。
+    // 0.7.6 (T8 / O24): Division by zero protection -- when the TSC has not
+    // advanced (the interval between two samples is extremely short),
+    // seconds is 0 and dividing gives +inf, which is a meaningless value to
+    // the outside world.
+    // The xnuTSCFreq == 0 case is blocked by tscFreqValid in start() as well
+    // (a symbol existing does not mean its value is valid, see Round 4 M5).
     if(seconds <= 0.0) return;
 
-    // 0.7.6 (T8 / O12): 修正后的换算，对齐 LHM 的 Amd17Cpu.cs：
-    //     功率(W) = ΔESU × 2^-ESU(J) / Δ秒
-    // 不含 pwrTimeUnit —— TU（时间粒度 2^-TU 秒）只有在用 RAPL 自己的
-    // 时间戳时才有意义，这里的时间来自 TSC，与 TU 无关。
+    // 0.7.6 (T8 / O12): Corrected conversion, aligned with LHM's Amd17Cpu.cs:
+    //     Power(W) = delta ESU x 2^-ESU(J) / delta seconds
+    // pwrTimeUnit is not included -- TU (time granularity 2^-TU seconds) only
+    // makes sense when using RAPL's own
+    // timestamps; the time here comes from the TSC and has nothing to do with
+    // TU.
     double eCorrected = (pwrEnergyUnit * (double)energyDelta) / seconds;
 
-    // 0.7.6 (T8 / O12): 旧公式额外乘了 `pwrTimeUnit * 1000` ——
-    // 无量纲依据的因子（LHM 参考实现里没有），是当前功率读数系统性偏低的
-    // 原因。按 Q1 的决策 (b)，**对外仍然给旧值**：修正值只在这里并排算出来，
-    // 在 -amdpdbg 下双值对照一周，确认无误后再用单独一次提交切换对外值。
+    // 0.7.6 (T8 / O12): The legacy formula additionally multiplied by
+    // `pwrTimeUnit * 1000` --
+    // a factor with no dimensional justification (absent from LHM's reference
+    // implementation), and the reason the current power reading is
+    // systematically low. Per the Q1 decision (b), **the external value stays
+    // the legacy one**: the corrected value is only computed side by side here,
+    // compared under -amdpdbg as dual values for one week, and switched as the
+    // external value in a separate commit once confirmed correct.
     //
-    // 括号位置与旧代码严格一致（`e *= pwrTimeUnit * 1000`）：
-    // 浮点乘法不结合，(e * pwrTimeUnit) * 1000 与 e * (pwrTimeUnit * 1000)
-    // 的末位可能不同 —— 对外值必须与 0.7.5 逐位相同才好做对照。
+    // The parenthesis placement is strictly identical to the legacy code
+    // (`e *= pwrTimeUnit * 1000`):
+    // floating-point multiplication is not associative; the last bits of
+    // (e * pwrTimeUnit) * 1000 and e * (pwrTimeUnit * 1000) can differ --
+    // the external value must be bit-identical to 0.7.5 for the comparison to
+    // work.
     double eLegacy = eCorrected * (pwrTimeUnit * 1000.0);
 
     uniPackageEnergy = eLegacy;
 
-    // 0.7.6 (T8 / O12, Q1=b): 双值对照日志（-amdpdbg，每 30 s 一次）。
+    // 0.7.6 (T8 / O12, Q1=b): Dual-value comparison log (-amdpdbg, once every
+    // 30 s).
     if(ADDPR(debugEnabled)){
         uint64_t nowNs = getCurrentTimeNs();
         if(nowNs - lastPowerDiagNs > 30ULL * 1000000000ULL){
