@@ -19,7 +19,7 @@
 - ✅ [CI_VERSION_SYNC — CI switched to packaging script + single-source version number](Archive/2026-10/CI_VERSION_SYNC_PLAN.md) — Completed 2026-10-28
 - ✅ [BUILD_SCRIPT — one-click packaging script for local/CI](Archive/2026-10/BUILD_SCRIPT_PLAN.md) — Completed 2026-10-28
 - ✅ [AMDRyzenCPUPM REVIEW_FIX — fixes for issues found in review](Archive/2026-10/AMDPOWERMGMT_REVIEW_FIX_PLAN.md) — Completed 2026-10-23
-- ✅ [AMD Power Gadget Chinese language pack (localization)](Archive/2026-10/APG_CHINESE_LOCALIZATION_PLAN.md) — Completed 2026-10-23
+
 
 ### 2026-08
 - ✅ [AMDRyzenCPUPM 0.7.2 Spinlock Panic — 0.7.4 fix record](Archive/2026-08/AMDRyzenCPUPM_072_SPINLOCK_FIX_PLAN.md) — Completed 2026-08-26
