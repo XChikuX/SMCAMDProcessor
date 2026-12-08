@@ -389,12 +389,20 @@ class ProcessorModel {
         return PStateDef
     }
     
+    /// The P-states the firmware defined (frequency and divisor set), including a state the
+    /// firmware ships disabled: 0.7.7 lists the 2640 MHz step of the G14 and the Power Tool
+    /// enables it when it is chosen.
     func getValidPStateIndexes() -> [Int] {
         return PStateDef.enumerated().compactMap { index, definition in
-            let enabled = (definition & 0x8000000000000000) != 0
             let valid = (definition & 0xff) != 0 && ((definition >> 8) & 0x3f) != 0
-            return enabled && valid ? index : nil
+            return valid ? index : nil
         }
+    }
+
+    /// Whether the enable bit of a state's definition is set (read on CPU 0).
+    func isPStateEnabled(_ index: Int) -> Bool {
+        guard PStateDef.indices.contains(index) else { return false }
+        return PStateDef[index] & 0x8000000000000000 != 0
     }
 
     func getValidPStateClocks() -> [Float] {

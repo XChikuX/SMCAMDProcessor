@@ -112,6 +112,20 @@ enum AsusFanMode: Int, CaseIterable {
         case .turbo: return NSLocalizedString("Turbo", comment: "ASUS fan mode")
         }
     }
+
+    /// The word of the helper command line ("FAN auto <word>"). Not localized: the app and
+    /// the helper must agree on it regardless of the UI language.
+    var word: String {
+        switch self {
+        case .balanced: return "balanced"
+        case .silent: return "silent"
+        case .turbo: return "turbo"
+        }
+    }
+
+    static func fromWord(_ word: String) -> AsusFanMode? {
+        return allCases.first { $0.word == word.lowercased() }
+    }
 }
 
 /// Minimal AppleSMC user-client access (selector 2, the classic SMC key-data request).
@@ -341,7 +355,15 @@ final class AsusSMC {
         case .failed(let code):
             return .failed(String(format: NSLocalizedString("The SMC returned error 0x%08X.", comment: "AsusSMC write error"), UInt32(bitPattern: code)))
         case .notPrivileged:
-            return AsusSMCPrivilegedWrite.runElevated(key: key, data: data, prompt: prompt)
+            // 0.7.7 (FR-H2): The helper writes without a prompt once it is installed.
+            switch PrivilegedHelper.send("ASMC \(key) \(AsusSMCPrivilegedWrite.encodeHex(data))") {
+            case .ok:
+                return .ok
+            case .refused(let message):
+                return .failed(message)
+            case .unavailable:
+                return AsusSMCPrivilegedWrite.runElevated(key: key, data: data, prompt: prompt)
+            }
         }
     }
 }
@@ -362,45 +384,42 @@ enum AsusSMCPrivilegedWrite {
             FileHandle.standardError.write(Data("invalid arguments\n".utf8))
             return 2
         }
-        let key = arguments[2]
+        let result = perform(key: arguments[2], data: data)
+        if result.status != 0 {
+            FileHandle.standardError.write(Data((result.message + "\n").utf8))
+        }
+        return result.status
+    }
+
+    /// Validates and writes one AsusSMC key. Must run as root. Used by the elevated
+    /// one-shot copy and by the helper; status 0 is success.
+    static func perform(key: String, data: [UInt8]) -> (status: Int32, message: String) {
         switch key {
         case AsusSMC.keyChargeLimit:
             guard data.count == 1, AsusSMC.allowedChargeLimits.contains(data[0]) else {
-                FileHandle.standardError.write(Data("charge limit must be 60, 80 or 100\n".utf8))
-                return 2
+                return (2, "charge limit must be 60, 80 or 100")
             }
         case AsusFan.cpu.curveWriteKey, AsusFan.gpu.curveWriteKey:
             guard data.count == 16, let curve = AsusFanCurve(bytes: data), curve.validationError == nil else {
-                FileHandle.standardError.write(Data("invalid fan curve\n".utf8))
-                return 2
+                return (2, "invalid fan curve")
             }
         default:
-            FileHandle.standardError.write(Data("unsupported key\n".utf8))
-            return 2
+            return (2, "unsupported key")
         }
-        guard let smc = AppleSMCConnection() else {
-            FileHandle.standardError.write(Data("cannot open the SMC\n".utf8))
-            return 1
-        }
+        guard let smc = AppleSMCConnection() else { return (1, "cannot open the SMC") }
         switch smc.write(key, data) {
         case .ok:
             break
         case .notPrivileged:
-            FileHandle.standardError.write(Data("not running as root\n".utf8))
-            return 1
+            return (1, "not running as root")
         case .refused(let code):
-            FileHandle.standardError.write(Data(String(format: "AsusSMC refused the value (SMC result 0x%02X)\n", code).utf8))
-            return 1
+            return (1, String(format: "AsusSMC refused the value (SMC result 0x%02X)", code))
         case .failed(let code):
-            FileHandle.standardError.write(Data(String(format: "SMC write failed (0x%08X)\n", UInt32(bitPattern: code)).utf8))
-            return 1
+            return (1, String(format: "SMC write failed (0x%08X)", UInt32(bitPattern: code)))
         }
         // Every allowed key reads back what was written last.
-        guard smc.read(key) == data else {
-            FileHandle.standardError.write(Data("the value did not stick\n".utf8))
-            return 1
-        }
-        return 0
+        guard smc.read(key) == data else { return (1, "the value did not stick") }
+        return (0, "")
     }
 
     static func encodeHex(_ data: [UInt8]) -> String {
@@ -422,14 +441,17 @@ enum AsusSMCPrivilegedWrite {
 
     /// Runs on the main thread (NSAppleScript); blocks while the password prompt is up.
     static func runElevated(key: String, data: [UInt8], prompt: String) -> AsusSMC.Outcome {
+        return runElevated(arguments: [flag, key, encodeHex(data)], prompt: prompt)
+    }
+
+    /// Runs this executable with `arguments` as root. The arguments are fixed words and hex
+    /// payloads checked by the receiving copy; they are single-quoted for the shell anyway.
+    static func runElevated(arguments: [String], prompt: String) -> AsusSMC.Outcome {
         guard let executable = Bundle.main.executablePath else {
             return .failed(NSLocalizedString("The application executable was not found.", comment: "AsusSMC write error"))
         }
-        // Shell: single-quote the path. AppleScript: escape backslashes and double quotes.
-        // The key and the hex payload are fixed-alphabet values checked above and again by
-        // the elevated copy.
-        let quotedPath = "'" + executable.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let command = "\(quotedPath) \(flag) \(key) \(encodeHex(data))"
+        func shellQuote(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let command = ([executable] + arguments).map(shellQuote).joined(separator: " ")
         func appleScriptString(_ text: String) -> String {
             return "\"" + text.replacingOccurrences(of: "\\", with: "\\\\")
                               .replacingOccurrences(of: "\"", with: "\\\"") + "\""

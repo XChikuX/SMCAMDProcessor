@@ -54,6 +54,9 @@
 		B5F46D83240E76D9009F2961 /* PowerToolViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */; };
 		CAC2E3C1E7C150CC8938D9BF /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8E3F8DD4329B9F28FC7140D /* main.swift */; };
 		2440739AB8D0917B6C38810D /* AsusSMC.swift in Sources */ = {isa = PBXBuildFile; fileRef = C197A6A4E441BBB18C910B39 /* AsusSMC.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F005 /* FanModeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F006 /* FanModeController.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F003 /* PrivilegedHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F004 /* PrivilegedHelper.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F001 /* AsusFanPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F002 /* AsusFanPolicy.swift */; };
 		E8F8BA58AC6C32B5EEE8C314 /* AsusControlViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */; };
 /* End PBXBuildFile section */
 
@@ -128,6 +131,9 @@
 		B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerToolViewController.swift; sourceTree = "<group>"; };
 		C8E3F8DD4329B9F28FC7140D /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		C197A6A4E441BBB18C910B39 /* AsusSMC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusSMC.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F006 /* FanModeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FanModeController.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F004 /* PrivilegedHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivilegedHelper.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F002 /* AsusFanPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusFanPolicy.swift; sourceTree = "<group>"; };
 		CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusControlViewController.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -194,6 +200,7 @@
 				B5F46D80240E6F19009F2961 /* ProcessorModel.swift */,
 				B56162C62400EF770006A7D8 /* AppDelegate.swift */,
 				033278FE405C5AF97FB56453 /* ASUS */,
+				A7C1D2E3F4A5B6C7D8E9F007 /* Privileged */,
 				B56162C82400EF770006A7D8 /* ViewController.swift */,
 				B51BE99E26B2CBB4002BEE3C /* StatusbarController.swift */,
 				B5787764241105DE001AE704 /* Power Tool */,
@@ -232,6 +239,7 @@
 				B568E7352414D174007CEEC1 /* CPUSpeedShiftView.swift */,
 				B5F46D7E240E593D009F2961 /* CPUPowerStepView.swift */,
 				B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */,
+				A7C1D2E3F4A5B6C7D8E9F006 /* FanModeController.swift */,
 				B5DB81D02417CB5E00741A38 /* PStateEditorViewController.swift */,
 			);
 			path = "Power Tool";
@@ -357,11 +365,20 @@
 			path = symresolver;
 			sourceTree = "<group>";
 		};
+		A7C1D2E3F4A5B6C7D8E9F007 /* Privileged */ = {
+			isa = PBXGroup;
+			children = (
+				A7C1D2E3F4A5B6C7D8E9F004 /* PrivilegedHelper.swift */,
+			);
+			path = Privileged;
+			sourceTree = "<group>";
+		};
 		033278FE405C5AF97FB56453 /* ASUS */ = {
 			isa = PBXGroup;
 			children = (
 				C197A6A4E441BBB18C910B39 /* AsusSMC.swift */,
 				CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */,
+				A7C1D2E3F4A5B6C7D8E9F002 /* AsusFanPolicy.swift */,
 			);
 			path = ASUS;
 			sourceTree = "<group>";
@@ -578,6 +595,9 @@
 				B5F46D81240E6F19009F2961 /* ProcessorModel.swift in Sources */,
 				CAC2E3C1E7C150CC8938D9BF /* main.swift in Sources */,
 				2440739AB8D0917B6C38810D /* AsusSMC.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F005 /* FanModeController.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F003 /* PrivilegedHelper.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F001 /* AsusFanPolicy.swift in Sources */,
 				E8F8BA58AC6C32B5EEE8C314 /* AsusControlViewController.swift in Sources */,
 				B5DB81D12417CB5E00741A38 /* PStateEditorViewController.swift in Sources */,
 				B561633524010C050006A7D8 /* GraphView.swift in Sources */,

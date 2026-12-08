@@ -122,6 +122,11 @@ final class AsusFanCurveView: NSView {
     }
 }
 
+/// A document view whose origin is its top-left corner, so scrolled content starts at the top.
+final class AsusFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 /// Rounded background of a window section. NSBox is not used: it positions its content view
 /// with autoresizing, so a box did not grow to fit content laid out with constraints.
 final class AsusSectionPanel: NSView {
@@ -149,7 +154,8 @@ final class AsusControlViewController: NSViewController, NSWindowDelegate, NSTex
         let controller = AsusControlViewController()
         let window = NSWindow(contentViewController: controller)
         window.title = NSLocalizedString("ASUS Controls", comment: "Title of the ASUS charge limit and fan curve window")
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.contentMinSize = NSSize(width: 560, height: 360)
         window.isReleasedWhenClosed = false
         window.delegate = controller
         let windowController = NSWindowController(window: window)
@@ -180,7 +186,7 @@ final class AsusControlViewController: NSViewController, NSWindowDelegate, NSTex
     private var dutyFields: [NSTextField] = []
     private let curveStatus = AsusControlViewController.label("", secondary: true)
     private let curveError = AsusControlViewController.label("", secondary: false)
-    private let applyButton = NSButton(title: NSLocalizedString("Apply Custom Curve", comment: "Button writing the edited fan curve"), target: nil, action: nil)
+    private let applyButton = NSButton(title: NSLocalizedString("Apply", comment: "Button writing the edited fan curve"), target: nil, action: nil)
     private var loadLastButton: NSButton?
     /// Firmware curves of the selected fan, indexed by AsusFanMode.
     private var modeCurves: [AsusFanCurve?] = [nil, nil, nil]
@@ -243,7 +249,7 @@ final class AsusControlViewController: NSViewController, NSWindowDelegate, NSTex
         asus.refresh()
 
         let title = Self.label(NSLocalizedString("ASUS Controls", comment: "Title of the ASUS charge limit and fan curve window"), secondary: false, size: 17, bold: true)
-        let subtitle = Self.label(String(format: NSLocalizedString("%@ is loaded. Changes go to the laptop's embedded controller and ask for an administrator password.", comment: "ASUS window subtitle with the detected AsusSMC version"), asus.description), secondary: true)
+        let subtitle = Self.label(String(format: NSLocalizedString("%@ is loaded. Changes go to the laptop's embedded controller through the AMD Power Gadget helper, which asks for an administrator password once when it is set up.", comment: "ASUS window subtitle with the detected AsusSMC version"), asus.description), secondary: true)
 
         var sections: [NSView] = [title, subtitle, liveStatus]
         sections.append(Self.box(NSLocalizedString("Battery Charge Limit", comment: "ASUS window section title"), content: buildChargeSection()))
@@ -256,16 +262,47 @@ final class AsusControlViewController: NSViewController, NSWindowDelegate, NSTex
             section.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -40).isActive = true
         }
 
-        let container = NSView()
-        container.addSubview(root)
+        // 0.7.7 (FR-AS6): The content scrolls. It used to be a fixed-size view, so a window
+        // taller than the screen could not be scrolled.
+        let document = AsusFlippedView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(root)
         NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            root.topAnchor.constraint(equalTo: container.topAnchor),
-            root.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            container.widthAnchor.constraint(equalToConstant: 660)
+            root.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            root.topAnchor.constraint(equalTo: document.topAnchor),
+            root.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+            document.widthAnchor.constraint(equalToConstant: 660)
         ])
-        view = container
+        documentView = document
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 676, height: 640))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.documentView = document
+        NSLayoutConstraint.activate([
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor)
+        ])
+        view = scroll
+        preferredContentSize = NSSize(width: 676, height: 640)
+    }
+
+    private var documentView: NSView?
+    private var sizedToContent = false
+
+    /// Fit the window to the content once, but never taller than the screen.
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        guard !sizedToContent, let window = view.window, let document = documentView else { return }
+        sizedToContent = true
+        document.layoutSubtreeIfNeeded()
+        let available = (window.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
+        let height = min(document.fittingSize.height, available - 90)
+        window.setContentSize(NSSize(width: 676, height: max(360, height)))
+        window.center()
     }
 
     private func buildChargeSection() -> NSView {

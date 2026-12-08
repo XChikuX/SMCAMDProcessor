@@ -68,7 +68,10 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         guard result != KERN_SUCCESS else { return }
         let alert = NSAlert()
         alert.messageText = NSLocalizedString("The Change Was Not Applied", comment: "Alert title shown when the driver refuses a power setting change")
-        if result == kIOReturnNotPrivileged {
+        if let message = lastHelperMessage {
+            lastHelperMessage = nil
+            alert.informativeText = message
+        } else if result == kIOReturnNotPrivileged {
             alert.informativeText = NSLocalizedString("""
             Changing this setting needs administrator rights.
 
@@ -81,29 +84,57 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         alert.addButton(withTitle: NSLocalizedString("Done", comment: "Button title to close the alert"))
         presentAlert(alert)
     }
+    /// 0.7.7 (FR-H2): CPU changes go through the root helper (no password after the one-time
+    /// setup). When the helper cannot be used the direct driver call is tried, which may ask
+    /// for approval in the driver's own dialog.
+    private var lastHelperMessage: String?
+    private var fanModes: FanModeController?
+
+    private func privileged(_ command: String, _ value: Int, fallback: () -> kern_return_t) -> kern_return_t {
+        switch PrivilegedHelper.send("\(command) \(value)") {
+        case .ok:
+            return KERN_SUCCESS
+        case .refused(let message):
+            lastHelperMessage = message
+            return kIOReturnError
+        case .unavailable:
+            return fallback()
+        }
+    }
+
     @IBOutlet weak var cpbSupportedBox: NSButton!
     @IBOutlet weak var cpbEnabledBox: NSButton!
     @IBAction func cpbEnabledBox(_ sender: Any) {
-        let result = ProcessorModel.shared.setCPB(enabled: cpbEnabledBox.state == .on)
+        // Core Performance Boost always asks for the administrator password.
+        switch PrivilegedCPUWrite.setCPB(enabled: cpbEnabledBox.state == .on) {
+        case .ok, .cancelled:
+            break
+        case .failed(let message):
+            lastHelperMessage = message
+            reportRefusal(kIOReturnError)
+        }
         updateCPB()
-        reportRefusal(result)
+        refreshFanContext(apply: true)
     }
     
     @IBOutlet weak var asaBox: NSButton!
     @IBAction func onASA(_ sender: Any) {
-        let result = ProcessorModel.shared.setPPM(enabled: asaBox.state == .on)
+        let enabled = asaBox.state == .on
+        let result = privileged("PPM", enabled ? 1 : 0, fallback: { ProcessorModel.shared.setPPM(enabled: enabled) })
 
         if result == KERN_SUCCESS {
-            overviewSpeedShift.setOptions(newOptions: nil, selection: asaBox.state == .on ? -1 : 0)
+            overviewSpeedShift.setOptions(newOptions: nil, selection: enabled ? -1 : 0)
         }
 
         updateASA()
+        if result == KERN_SUCCESS { updatePStateDef(); refreshFanContext(apply: true) }
         reportRefusal(result)
     }
     
     @IBOutlet weak var lpmBox: NSButton!
     @IBAction func onLPM(_ sender: Any) {
-        let result = ProcessorModel.shared.setLPM(enabled: lpmBox.state == .on)
+        let enabled = lpmBox.state == .on
+        let result = privileged("LPM", enabled ? 1 : 0, fallback: { ProcessorModel.shared.setLPM(enabled: enabled) })
         updateLPM()
         reportRefusal(result)
     }
@@ -131,6 +162,26 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         }
     }
     
+    /// The fan profile the CPU settings call for (see FanModeController).
+    private func fanContext(selectedIndex: Int? = nil) -> FanModeController.Context {
+        let model = ProcessorModel.shared
+        if model.getCPB()[1] { return .boost }
+        if model.getPPM() { return .automatic }
+        let index = selectedIndex ?? model.getPState()
+        let indexes = model.getValidPStateIndexes()
+        let clocks = model.getValidPStateClocks()
+        guard let position = indexes.firstIndex(of: index), clocks.indices.contains(position),
+              let fastest = clocks.max(), let slowest = clocks.min(), fastest != slowest else {
+            return .step(.balanced)
+        }
+        let clock = clocks[position]
+        return .step(clock == fastest ? .turbo : (clock == slowest ? .silent : .balanced))
+    }
+
+    private func refreshFanContext(apply: Bool) {
+        fanModes?.setContext(fanContext(), apply: apply)
+    }
+
     @IBAction func fanControlButton(_ sender: Any) {
         // ASUS laptops: the embedded controller drives the fans; AsusSMC exposes the
         // fan curve, and probing desktop Super I/O chips there is pointless.
@@ -158,6 +209,9 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         updatePStateDef()
         updateCPB()
         updateASA()
+
+        fanModes = FanModeController(in: view) { [weak self] in self?.fanControlButton(self as Any) }
+        refreshFanContext(apply: false)
         
         topLabel1.font = NSFont(name: "SF Pro Rounded", size: 32)
         topLabel2.font = NSFont(name: "SF Pro Rounded", size: 32)
@@ -168,6 +222,33 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         AppDelegate.updateDockIcon()
     }
     
+    private var widened = false
+
+    /// 0.7.7 (FR-A8): More horizontal room. The window can be resized sideways (it was a fixed
+    /// 612 pt wide), opens wider, and the graph and the configuration panel stretch with it.
+    /// Controls on the right edge follow the edge. The height stays fixed.
+    private func widenWindow() {
+        guard !widened, let window = view.window else { return }
+        widened = true
+        func visit(_ v: NSView) {
+            if v is NSBox && v.frame.width >= 500 && v.frame.height >= 150 && v.frame.height < 640 {
+                v.autoresizingMask = [.width, .minYMargin]           // the graph box and the configuration box
+            } else if v is NSPopUpButton || v is NSSegmentedControl || v is FanWindowButton || v is CPUSpeedShiftView
+                        || (v is NSTextField && v.frame.minX > 380 && v.frame.width < 200 && v.frame.maxY > 220 && v.frame.maxY < 280 && v.enclosingScrollView == nil && v.superview?.superview is NSTabView) {
+                v.autoresizingMask = [.minXMargin, .minYMargin]      // pinned to the right edge
+            }
+            for sub in v.subviews { visit(sub) }
+        }
+        visit(view)
+        if let outer = view.subviews.first(where: { $0 is NSBox }) { outer.autoresizingMask = [.width, .height] }
+
+        window.styleMask.insert(.resizable)
+        let height = window.contentRect(forFrameRect: window.frame).height
+        window.contentMinSize = NSSize(width: 612, height: height)
+        window.contentMaxSize = NSSize(width: 1800, height: height)
+        window.setContentSize(NSSize(width: 860, height: height))
+    }
+
     override func viewWillAppear() {
         view.window?.delegate = self
         if timer == nil || !timer!.isValid{
@@ -177,6 +258,11 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         }
     }
     
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        widenWindow()
+    }
+
     override func viewWillDisappear() {
         timer?.invalidate()
     }
@@ -224,12 +310,27 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
     @IBAction func onOverviewSpeedStep(_ sender: Any) {
         let selected = overviewSpeedShift.selectedItem
         guard validStateIndexes.indices.contains(selected) else { return }
-        var result = ProcessorModel.shared.setPPM(enabled: false)
+        let index = validStateIndexes[selected]
+        var result = privileged("PPM", 0, fallback: { ProcessorModel.shared.setPPM(enabled: false) })
+        // 0.7.7: The firmware ships the 2640 MHz step disabled; choosing it enables it first.
+        if result == KERN_SUCCESS && !ProcessorModel.shared.isPStateEnabled(index) {
+            result = privileged("ENABLEPSTATE", index, fallback: {
+                var definitions = ProcessorModel.shared.getPStateDef()
+                guard definitions.indices.contains(index) else { return kIOReturnBadArgument }
+                definitions[index] |= 0x8000000000000000
+                let written = ProcessorModel.shared.setPState(def: definitions)
+                return written == 0 ? KERN_SUCCESS : kern_return_t(truncatingIfNeeded: written)
+            })
+        }
         if result == KERN_SUCCESS {
-            result = ProcessorModel.shared.setPState(state: validStateIndexes[selected])
+            result = privileged("PSTATE", index, fallback: { ProcessorModel.shared.setPState(state: index) })
         }
         updateASA()
         updatePStateDef()
+        if result == KERN_SUCCESS {
+            // The metric that carries the current state is read on the next tick.
+            fanModes?.setContext(fanContext(selectedIndex: index), apply: true)
+        }
         reportRefusal(result)
     }
     

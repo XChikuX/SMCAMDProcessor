@@ -86,6 +86,73 @@ class ViewController: NSViewController, NSWindowDelegate {
         view.window?.delegate = self
         view.window?.isMovableByWindowBackground = true
     }
+
+    private var arranged = false
+
+    /// 0.7.7 (FR-A9): The three graphs sit side by side instead of one above the other, so the
+    /// window is wide and short instead of 770 pt tall, and it can be resized freely. The
+    /// storyboard's single vertical column (fixed 370 pt wide) is rebuilt around the same views.
+    private func arrangeGraphsHorizontally() {
+        guard !arranged, let window = view.window,
+              let oldColumn = frequencyGraphView.superview as? NSStackView,
+              let header = oldColumn.arrangedSubviews.first,
+              let footer = oldColumn.arrangedSubviews.last,
+              header !== frequencyGraphView, footer !== powerGraphView else { return }
+        arranged = true
+
+        let graphs: [NSView] = [frequencyGraphView, temperatureGraphView, powerGraphView]
+        for item in [header] + graphs + [footer] {
+            oldColumn.removeArrangedSubview(item)
+            item.removeFromSuperview()
+        }
+
+        let row = NSStackView(views: graphs)
+        row.orientation = .horizontal
+        row.distribution = .fillEqually
+        row.alignment = .top
+        row.spacing = 16
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let column = NSStackView(views: [header, row, footer])
+        column.orientation = .vertical
+        column.alignment = .centerX
+        column.spacing = 20
+        column.translatesAutoresizingMaskIntoConstraints = false
+
+        let document = FlippedDocumentView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(column)
+        scrollView.documentView = document
+        let clip = scrollView.contentView
+        NSLayoutConstraint.activate([
+            document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            document.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+            document.topAnchor.constraint(equalTo: clip.topAnchor),
+            column.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 20),
+            column.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -20),
+            column.topAnchor.constraint(equalTo: document.topAnchor, constant: 20),
+            column.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -20),
+            header.widthAnchor.constraint(equalTo: column.widthAnchor),
+            footer.heightAnchor.constraint(equalToConstant: 74),
+            footer.widthAnchor.constraint(equalToConstant: 370),
+            row.widthAnchor.constraint(equalTo: column.widthAnchor)
+        ])
+
+        let available = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1400, height: 900)
+        let width = min(1240, available.width - 40)
+        window.contentMinSize = NSSize(width: 760, height: 320)
+        window.setContentSize(NSSize(width: width, height: 440))
+        view.layoutSubtreeIfNeeded()
+        let chromeHeight = window.frame.height - window.contentRect(forFrameRect: window.frame).height
+        let height = min(document.fittingSize.height, available.height - chromeHeight - 20)
+        window.setContentSize(NSSize(width: width, height: max(320, height)))
+        window.center()
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        arrangeGraphsHorizontally()
+    }
     
     override var representedObject: Any? {
         didSet {
@@ -149,3 +216,7 @@ class ViewController: NSViewController, NSWindowDelegate {
     
 }
 
+/// A document view whose origin is its top-left corner, so scrolled content starts at the top.
+final class FlippedDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}

@@ -72,38 +72,55 @@ class CPUPowerStepView: NSView {
         viewBottom = frame.height * viewBottomPercentage
         viewHeight = viewTop - viewBottom
         
+        coreCount = totalCores
+        for _ in 0..<max(totalCores, 0) {
+            let barLayer = CPUBarLayer()
+            barLayer.frequencyColor = barColor1.cgColor
+            barLayer.loadColor = barColor2.cgColor
+            self.layer!.addSublayer(barLayer)
+            barLayers.append(barLayer)
+        }
+        layoutBars()
+        for barLayer in barLayers { barLayer.display() }
+    }
+
+    var coreCount = 0
+
+    /// 0.7.7 (FR-A8): The bars used to be placed once, at the width of the view at setup. They
+    /// are laid out again whenever the view is resized, so the window can be made wider.
+    private func layoutBars() {
+        guard coreCount > 0, barLayers.count == coreCount else { return }
+        viewTop = frame.height * viewTopPercentage
+        viewBottom = frame.height * viewBottomPercentage
+        viewHeight = viewTop - viewBottom
+
         let barViewWidth = frame.width - barMarginRight - barMarginLeft
         var barWidth = (barViewWidth - barSpacing *
-            CGFloat(totalCores + 1)) / CGFloat(totalCores)
+            CGFloat(coreCount + 1)) / CGFloat(coreCount)
         var actualBarSpacing = barSpacing
         if barWidth > maxBarWidth {
             barWidth = maxBarWidth
             actualBarSpacing = (barViewWidth - barWidth *
-                CGFloat(totalCores)) / CGFloat(totalCores + 1)
+                CGFloat(coreCount)) / CGFloat(coreCount + 1)
         }
-    
-        
-        for i in 0...totalCores-1 {
-            let barLayer = CPUBarLayer()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        verticalLines = []
+        for (i, barLayer) in barLayers.enumerated() {
             let s = actualBarSpacing + (CGFloat(i) * (barWidth + actualBarSpacing)) + barMarginLeft
-            
             barLayer.frame = NSRect(x: s, y: viewBottom, width: barWidth, height: viewHeight)
-            
-            barLayer.frequencyColor = barColor1.cgColor
-            barLayer.loadColor = barColor2.cgColor
-            
-            
-            
-            self.layer!.addSublayer(barLayer)
-            barLayer.display()
-            
-            barLayers.append(barLayer)
-            
             verticalLines.append(s + (barWidth + actualBarSpacing)*0.5 - barWidth*0.5-gridWidth*2)
         }
-        
+        CATransaction.commit()
     }
-    
+
+    override func layout() {
+        super.layout()
+        layoutBars()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         
