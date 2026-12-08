@@ -143,7 +143,8 @@ final class FanModeController: NSObject {
         switch context {
         case .boost: offered = [.turbo]
         case .automatic: offered = [.auto]
-        case .step(let profile): offered = profile == .auto ? [.auto] : [profile, .auto]
+        // 0.7.7 (FR-AS8): A manual step allows only its own profile (no Auto alternative).
+        case .step(let profile): offered = [profile]
         }
         if chosen == nil || !offered.contains(chosen!) { chosen = offered[0] }
         popup.removeAllItems()
@@ -154,6 +155,10 @@ final class FanModeController: NSObject {
         if let chosen = chosen, let index = offered.firstIndex(of: chosen) { popup.selectItem(at: index) }
         popup.isEnabled = context != .boost
     }
+
+    /// The firmware mode Auto follows: Balanced (Auto is offered only while Automatic Speed
+    /// Adjustment is on).
+    private var autoBase: AsusFanMode { .balanced }
 
     private func apply(_ profile: AsusFanProfile) {
         guard AsusSMC.shared.hasFanCurve else { return }
@@ -166,7 +171,7 @@ final class FanModeController: NSObject {
         case .unavailable:
             // No helper (declined or not installable): write the curves with a password each.
             var cancelled = false
-            let outcome = AsusFanPolicy.apply(profile, asus: AsusSMC.shared) { fan, curve in
+            let outcome = AsusFanPolicy.apply(profile, base: autoBase, asus: AsusSMC.shared) { fan, curve in
                 switch AsusSMC.shared.setFanCurve(curve, for: fan) {
                 case .ok: return true
                 case .cancelled: cancelled = true; return false

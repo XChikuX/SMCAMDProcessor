@@ -8,13 +8,12 @@
 //  matching mode, kept below 88 C and replaced from 88 C by a steep ladder that reaches full
 //  speed at 94 C, so there is a step at every 2 C between 88 and 94 and no jump.
 //
-//  0.7.7 (FR-AS7): Auto is different on purpose: it writes the firmware curve of the mode that
-//  matches the CPU speed step, unchanged. That is the closest AsusSMC gets to handing control
-//  back to the firmware: the EC follows exactly the table it would follow on its own in that
-//  mode. A true hand-back does not exist - the firmware only drops a custom curve when the
-//  thermal policy is written, which retunes the whole power profile (not just the fans) and
-//  goes through an SMM mailbox that AsusSMC deliberately does not touch. The firmware's active
-//  mode cannot be read back either, so Auto follows the CPU step the way the dropdown does.
+//  0.7.7 (FR-AS7): Auto follows the firmware curve of the mode that matches the CPU speed step
+//  (Balanced while Automatic Speed Adjustment is on).
+//  0.7.7 (FR-AS8): ...with the same steep tail as the other profiles. Auto used to write the
+//  firmware curve unchanged (Balanced: 69 % at 98 C), so with Automatic Speed Adjustment on --
+//  the default, and what the helper applies at boot -- the laptop still ran the stock curve
+//  that hangs it at 91-94 C. Every profile now gets the tail.
 //
 
 import Foundation
@@ -102,9 +101,8 @@ enum AsusFanPolicy {
     /// and returns whether it was accepted. Returns how many fans were written and how many
     /// had no readable firmware curve or refused the write.
     ///
-    /// Auto writes the firmware curve of `base` unchanged; the other profiles harden theirs
-    /// with the steep tail. `base` is the firmware mode Auto follows, nil (or Balanced) when
-    /// the CPU state is unknown.
+    /// Every profile writes its firmware curve hardened with the steep tail (FR-AS8). `base` is
+    /// the firmware mode Auto follows, nil (or Balanced) when the CPU state is unknown.
     @discardableResult
     static func apply(_ profile: AsusFanProfile, base: AsusFanMode? = nil, asus: AsusSMC,
                       write: (AsusFan, AsusFanCurve) -> Bool) -> (written: Int, failed: Int) {
@@ -114,7 +112,7 @@ enum AsusFanPolicy {
         var failed = 0
         for fan in asus.curveFans {
             guard let firmwareCurve = asus.readModeCurve(fan, mode) else { failed += 1; continue }
-            let curve = profile == .auto ? firmwareCurve : hardened(firmwareCurve)
+            let curve = hardened(firmwareCurve)
             if write(fan, curve) { written += 1 } else { failed += 1 }
         }
         return (written, failed)
@@ -138,16 +136,14 @@ enum AsusFanPolicy {
 
     /// The profile and Auto base the live CPU state calls for, for the helper daemon at boot
     /// and after wake. Same rules as the Power Tool's dropdown: Core Performance Boost locks
-    /// the fan to Turbo, Automatic Speed Adjustment offers only Auto (Balanced curve), and a
-    /// manual step offers that step's profile and Auto. A stored profile that the state does
-    /// not allow falls back to the step's own profile, exactly like the dropdown resets.
-    static func resolve(stored: AsusFanProfile, boostEnabled: Bool, automatic: Bool,
+    /// the fan to Turbo, Automatic Speed Adjustment means Auto (Balanced curve), and a manual
+    /// step means that step's profile only (3300 Turbo, 2640 Balanced, 1600 Silent).
+    static func resolve(boostEnabled: Bool, automatic: Bool,
                         pState: Int?, pStateIndexes: [Int], pStateClocks: [Float])
         -> (profile: AsusFanProfile, base: AsusFanMode) {
         if boostEnabled { return (.turbo, .turbo) }
         if automatic { return (.auto, .balanced) }
         let step = stepProfile(pState: pState, pStateIndexes: pStateIndexes, pStateClocks: pStateClocks)
-        let profile = [step, .auto].contains(stored) ? stored : step
-        return (profile, step.baseMode)
+        return (step, step.baseMode)
     }
 }

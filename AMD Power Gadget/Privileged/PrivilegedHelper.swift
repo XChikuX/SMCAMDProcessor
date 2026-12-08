@@ -348,11 +348,36 @@ enum HelperDaemon {
         return profile
     }
 
+    /// 0.7.7 (FR-AS8): The profile the live CPU settings call for (CPB -> Turbo, Automatic
+    /// Speed Adjustment -> Auto, a manual step -> its profile), read from the driver. Falls
+    /// back to the stored profile when the driver cannot be read.
+    private static func liveProfile() -> (profile: AsusFanProfile, base: AsusFanMode) {
+        guard let kext = KextClient(),
+              let cpb = kext.readUInt64(selector: 11, count: 2),
+              let ppm = kext.readUInt64(selector: 13, count: 1),
+              let ctl = kext.readUInt64(selector: 9, count: 1),
+              let defs = kext.readUInt64(selector: 0, count: 8) else {
+            let stored = storedProfile()
+            return (stored, stored.baseMode)
+        }
+        var indexes: [Int] = []
+        var clocks: [Float] = []
+        for (i, d) in defs.enumerated() {
+            let fid = d & 0xff, dfs = (d >> 8) & 0x3f
+            guard fid != 0, dfs != 0 else { continue }
+            indexes.append(i)
+            clocks.append(Float(fid) / Float(dfs) * 200)
+        }
+        return AsusFanPolicy.resolve(boostEnabled: cpb[1] != 0, automatic: ppm[0] != 0,
+                                     pState: Int(ctl[0] & 0x7), pStateIndexes: indexes, pStateClocks: clocks)
+    }
+
     @discardableResult
-    private static func applyFanProfile(_ profile: AsusFanProfile, remember: Bool) -> (written: Int, failed: Int) {
+    private static func applyFanProfile(_ profile: AsusFanProfile, base: AsusFanMode? = nil,
+                                        remember: Bool) -> (written: Int, failed: Int) {
         smcLock.lock(); defer { smcLock.unlock() }
         guard let smc = AppleSMCConnection() else { return (0, 1) }
-        let outcome = AsusFanPolicy.apply(profile, asus: AsusSMC.shared) { fan, curve in
+        let outcome = AsusFanPolicy.apply(profile, base: base, asus: AsusSMC.shared) { fan, curve in
             guard curve.validationError == nil, smc.write(fan.curveWriteKey, curve.bytes) == .ok else { return false }
             return smc.read(fan.curveWriteKey) == curve.bytes
         }
@@ -363,7 +388,7 @@ enum HelperDaemon {
         return outcome
     }
 
-    /// Applies the stored profile (Auto when none) once AsusSMC is up, and again after wake.
+    /// Applies the profile the CPU settings call for once AsusSMC is up, and again after wake.
     private static func startFanKeeper() {
         Thread.detachNewThread {
             var attempts = 0
@@ -376,7 +401,8 @@ enum HelperDaemon {
                 last = now
                 guard !done, attempts < 60 else { continue }
                 attempts += 1
-                let outcome = applyFanProfile(storedProfile(), remember: false)
+                let live = liveProfile()
+                let outcome = applyFanProfile(live.profile, base: live.base, remember: false)
                 done = outcome.written > 0 && outcome.failed == 0
             }
         }

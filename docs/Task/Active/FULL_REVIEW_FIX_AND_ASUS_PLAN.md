@@ -193,6 +193,13 @@ The machine runs AsusSMC 1.4.2 wmifix2. All checks were non-root and read-only; 
   - a non-root write is refused and leaves the value unchanged;
   - the AppleScript quoting survives a path containing quotes and apostrophes.
 
+### 0.7.7 follow-up (FR-AS8)
+
+These items came from the user's list after the first deploy. Most of them landed in `ed08df2`: the root helper (FR-H2), fan profiles (FR-AS4/AS5), the 2640 MHz step, and the scrolling ASUS window with "Apply" (FR-AS6). The audit then found two gaps, fixed here:
+
+- **Auto curve:** Auto wrote the stock firmware curve unchanged (Balanced: 69% at 98 °C). That is what applies with Automatic Speed Adjustment on and what the helper applied at boot, so the G14 still ran the curve that hangs it at 91–94 °C. Every profile now gets the steep tail. On the G14 that gives CPU Balanced 88 °C 72%, 90 °C 84%, 92 °C 94%, 94 °C 100%.
+- **Profiles follow the CPU setting:** a manual step now offers only its own profile (3300 Turbo, 2640 Balanced, 1600 Silent), with no Auto alternative. The helper applies the profile the live CPU settings call for at boot and after wake: CPB → Turbo, Automatic Speed Adjustment → Auto, otherwise the step's profile.
+
 ## 5. Remaining Validation (user)
 
 1. Run `./Scripts/build.sh --clean` with Xcode installed (the pbxproj gained the ASUS group and `main.swift`; `@NSApplicationMain` was removed).
