@@ -59,7 +59,7 @@ and outputs `build/Release.zip` (after extraction, its root contains `AMDRyzenCP
 
 Common options: `--clean` (full rebuild), `--configuration Debug`, `--skip-deps`, `--no-zip`, `--help`.
 
-The dependencies are pinned: Lilu 1.7.2 (verified by SHA-256) and VirtualSMC 1.3.8 (verified by commit). Building needs macOS with Xcode. CI builds on GitHub Actions (`macos-latest`) and uploads `build/Release.zip`.
+The dependencies are pinned: Lilu 1.7.2 (verified by SHA-256) and VirtualSMC 1.3.8 (verified by commit). Building needs macOS with Xcode. CI builds on GitHub Actions (`macos-26-intel`) and uploads `build/Release.zip`.
 
 > The kext version number is maintained centrally via `AMDRYZEN_KEXT_VERSION` in the project file; change it in that single place when bumping the version.
 

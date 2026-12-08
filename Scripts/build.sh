@@ -263,8 +263,30 @@ build_scheme() {
         if ! xcodebuild -scheme "$scheme" -jobs 1 "${ARCH_ARGS[@]}" \
                 -configuration "$CONFIGURATION" -derivedDataPath "$DERIVED_DATA" \
                 >>"$LOG_FILE" 2>&1; then
-            printf '\033[1;31m[error]\033[0m %s failed to build, log tail:\n' "$scheme" >&2
-            tail -n 60 "$LOG_FILE" >&2
+            # 0.7.6 (FR-B5): The log tail is mostly the failing command line (thousands of
+            # characters); print the compiler diagnostics themselves first. On GitHub Actions
+            # they also become ::error annotations, so they show on the run page.
+            printf '\033[1;31m[error]\033[0m %s failed to build, compiler errors:\n' "$scheme" >&2
+            local section errors
+            section="$(awk -v s="===== $scheme =====" '$0 == s {found=1} found' "$LOG_FILE")"
+            errors="$(printf '%s\n' "$section" | grep -E '(^|: )(fatal )?error: ' | grep -v '^\*\*' | sort -u | head -n 40 || true)"
+            if [ -n "$errors" ]; then
+                printf '%s\n' "$errors" >&2
+                if [ -n "${GITHUB_ACTIONS:-}" ]; then
+                    printf '%s\n' "$errors" | while IFS= read -r line; do
+                        if [[ "$line" =~ ^(/[^:]+):([0-9]+):([0-9]+):\ (fatal\ )?error:\ (.*)$ ]]; then
+                            printf '::error file=%s,line=%s,col=%s::%s\n' "${BASH_REMATCH[1]#"$ROOT"/}" \
+                                "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[5]}"
+                        else
+                            printf '::error::%s\n' "$line"
+                        fi
+                    done
+                fi
+            else
+                printf '(no "error:" lines found)\n' >&2
+            fi
+            printf '\033[1;31m[error]\033[0m log tail:\n' >&2
+            tail -n 20 "$LOG_FILE" | cut -c1-400 >&2
             exit 1
         fi
     fi

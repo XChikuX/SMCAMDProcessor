@@ -24,7 +24,7 @@ Fork (XChikuX, via htmambo) of [trulyspinach/SMCAMDProcessor](https://github.com
 - Build order matters: APGLaunchHelper must build before AMD Power Gadget (its CopyFiles phase embeds the helper). `build.sh` already handles this — don't build schemes out of order.
 - **Version**: single source of truth is `AMDRYZEN_KEXT_VERSION` in `SMCAMDProcessor.xcodeproj/project.pbxproj` (currently 0.7.6). Never bump `CURRENT_PROJECT_VERSION`/`MARKETING_VERSION` individually.
 
-CI (`.github/workflows/main.yml`, macos-latest) runs `./Scripts/build.sh --clean` and uploads `build/Release.zip`.
+CI (`.github/workflows/main.yml`, `macos-26-intel`) runs `./Scripts/build.sh --clean` and uploads `build/Release.zip`.
 - It runs on pushes to master and tags, on PRs, and by manual dispatch.
 - The build job has a read-only token; a separate job uploads releases.
 - GitHub Actions must be enabled in the fork's Actions tab, or nothing runs.
