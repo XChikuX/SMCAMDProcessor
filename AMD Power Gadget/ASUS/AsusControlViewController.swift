@@ -311,7 +311,7 @@ final class AsusControlViewController: NSViewController, NSWindowDelegate, NSTex
         }
         chargeControl.target = self
         chargeControl.action = #selector(chargeLimitChanged(_:))
-        let note = Self.label(NSLocalizedString("The firmware cannot report the limit it holds. The selection shows the last value AsusSMC sent since boot; with none, the firmware keeps the last limit it was given (for example from Windows). The boot argument asussmccharge=60, 80 or 100 sets it at every boot.", comment: "Explanation of the ASUS charge limit"), secondary: true, size: 11)
+        let note = Self.label(NSLocalizedString("The firmware cannot report the limit it holds. The selection shows the last limit AsusSMC set since boot (AsusSMC 1.4.4 and newer count the boot argument and the battery toggle too; older versions only count this window); with none, the firmware keeps the last limit it was given (for example from Windows). The boot argument asussmccharge=60, 80 or 100 (no leading dash) sets it at every boot.", comment: "Explanation of the ASUS charge limit"), secondary: true, size: 11)
         return Self.column([chargeControl, chargeStatus, note])
     }
 
@@ -486,7 +486,7 @@ final class AsusControlViewController: NSViewController, NSWindowDelegate, NSTex
     private func showChargeLimit(_ value: UInt8?) {
         if let value = value, let index = AsusSMC.allowedChargeLimits.firstIndex(of: value) {
             chargeControl.selectedSegment = index
-            chargeStatus.stringValue = String(format: NSLocalizedString("Last set since boot: %d %%.", comment: "Charge limit status"), Int(value))
+            chargeStatus.stringValue = String(format: NSLocalizedString("Limit AsusSMC has set since boot: %d %%.", comment: "Charge limit status"), Int(value))
         } else {
             chargeControl.selectedSegment = -1
             chargeStatus.stringValue = value == nil

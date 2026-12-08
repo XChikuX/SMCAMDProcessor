@@ -275,7 +275,9 @@ final class AsusSMC {
         return Int(patch.dropFirst("wmifix".count))
     }
 
-    /// Last charge limit AsusSMC sent since boot; 0 when none was sent.
+    /// The charge limit AsusSMC holds; 0 when none was set since boot. AsusSMC 1.4.4 and newer
+    /// count a limit from the boot argument or the battery toggle as well; 1.4.3 and older only
+    /// report values written through the key.
     func readChargeLimit() -> UInt8? {
         return AppleSMCConnection()?.read(Self.keyChargeLimit)?.first
     }
@@ -295,6 +297,22 @@ final class AsusSMC {
         return curve
     }
 
+    /// 0.7.7 (FR-AS7): AsusSMC 1.4.4 (wmifix4) reports real rpm in F0Ac/F1Ac. 1.4.3 and older
+    /// reported the raw ACPI TACH value, where a smaller number is a faster fan; the rpm is
+    /// 2,156,250 / TACH. Newer kexts must not be converted again. A zero or an implausibly high
+    /// speed (the tach signal degrades near standstill) is not shown.
+    static let implausibleRPM = 9000
+
+    func rpm(fromKeyValue value: Int) -> Int? {
+        guard value > 0 else { return nil }
+        let rpm = (patchLevel ?? 0) >= 4 || !isTachScaleKnown ? value : 2_156_250 / value
+        return rpm > 0 && rpm <= Self.implausibleRPM ? rpm : nil
+    }
+
+    /// Only a "wmifix" patch below 4 reports raw TACH values; anything else (a later version,
+    /// or a name this app does not know) is treated as already in rpm.
+    private var isTachScaleKnown: Bool { patchLevel != nil }
+
     struct LiveReadings {
         var cpuTemperature: Double?     // degrees C
         var fanSpeeds: [AsusFan: Int] = [:]   // rpm, only fans whose key exists
@@ -308,7 +326,8 @@ final class AsusSMC {
         for fan in AsusFan.allCases {
             // fpe2: big-endian unsigned 16-bit with 2 fraction bits.
             if let b = smc.read(fan.speedKey), b.count == 2 {
-                readings.fanSpeeds[fan] = (Int(b[0]) << 8 | Int(b[1])) >> 2
+                let value = (Int(b[0]) << 8 | Int(b[1])) >> 2
+                if let rpm = rpm(fromKeyValue: value) { readings.fanSpeeds[fan] = rpm }
             }
         }
         // sp78: big-endian signed 16-bit with 8 fraction bits.
