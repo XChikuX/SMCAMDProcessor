@@ -123,24 +123,27 @@ pmProcessor_t* pmRyzen_get_processor(uint32_t);
 //   - phys_num fails -> 0 (this core's frequency data lands in slot 0, benign)
 //   - primary_in_core fails -> false (this core is skipped during sampling, benign)
 //   - is_master fails -> false (the master does not refresh the P-state table; functionality degrades but does not crash)
-inline x86_lcpu_t *pmRyzen_get_lcpu(uint32_t cpunum){
+// 0.7.6 (FR-K12): static inline. A plain C99 'inline' definition in a header emits no external
+// definition, so any call the compiler chooses not to inline (-O0 Debug builds) fails to link;
+// 'static inline' is valid in both the C and the C++ translation units that include this header.
+static inline x86_lcpu_t *pmRyzen_get_lcpu(uint32_t cpunum){
     if(cpunum >= XNU_MAX_CPU) return NULL;
     return pmRyzen_cpunum_to_lcpu[cpunum];
 }
 
-inline uint32_t pmRyzen_cpu_phys_num(uint32_t cpunum){
+static inline uint32_t pmRyzen_cpu_phys_num(uint32_t cpunum){
     x86_lcpu_t *lcpu = pmRyzen_get_lcpu(cpunum);
     if(lcpu == NULL || lcpu->core == NULL) return 0;
     return lcpu->core->pcore_num;
 }
 
-inline boolean_t pmRyzen_cpu_primary_in_core(uint32_t cpunum){
+static inline boolean_t pmRyzen_cpu_primary_in_core(uint32_t cpunum){
     x86_lcpu_t *lcpu = pmRyzen_get_lcpu(cpunum);
     if(lcpu == NULL || lcpu->core == NULL) return false;
     return lcpu->core->lcpus == lcpu;
 }
 
-inline boolean_t pmRyzen_cpu_is_master(uint32_t cpunum){
+static inline boolean_t pmRyzen_cpu_is_master(uint32_t cpunum){
     x86_lcpu_t *lcpu = pmRyzen_get_lcpu(cpunum);
     if(lcpu == NULL) return false;
     return lcpu->master;

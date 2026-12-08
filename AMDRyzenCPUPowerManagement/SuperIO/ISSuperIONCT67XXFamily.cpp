@@ -11,29 +11,53 @@ ISSuperIONCT67XXFamily::ISSuperIONCT67XXFamily(int psel, uint16_t addr, uint16_t
     lpcPortSel = psel;
     chipAddr = addr;
     
+    // 0.7.6 (FR-S3): Fan/control counts and register tables per LibreHardwareMonitor.
     switch (chipIntel) {
+        case CHIP_NCT610XD:
+            activeFansOnSystem = 3;
+            activeControlsOnSystem = 3;
+            rpmRegs = kFAN_RPM_REGS_610X;
+            pwmCmdRegs = kFAN_PWMCMD_REGS_610X;
+            ctrlModeRegs = kFAN_CTRL_MODE_REGS_610X;
+            pwmOutRegs = kFAN_PWMOUT_REGS_610X;
+            break;
+            
+        case CHIP_NCT6771F:
+            activeFansOnSystem = 4;
+            activeControlsOnSystem = 3;
+            rpmRegs = kFAN_RPM_REGS_677XF;
+            break;
+            
+        case CHIP_NCT6776F:
+            activeFansOnSystem = 5;
+            activeControlsOnSystem = 3;
+            rpmRegs = kFAN_RPM_REGS_677XF;
+            break;
+            
         case CHIP_NCT6779D:
             activeFansOnSystem = 5;
+            activeControlsOnSystem = 5;
             break;
         
         case CHIP_NCT6797D:
         case CHIP_NCT6798D:
-            activeFansOnSystem = 7;
-            break;
-            
         case CHIP_NCT6799D:
             activeFansOnSystem = 7;
+            activeControlsOnSystem = 7;
+            pwmOutRegs = kFAN_PWMOUT_REGS_6797;
+            break;
+            
+        case CHIP_NCT6796DR:
+            activeFansOnSystem = 7;
+            activeControlsOnSystem = 7;
             break;
             
         default:
             activeFansOnSystem = 6;
+            activeControlsOnSystem = 6;
             break;
     }
-    
-    //backup default ctrl mode
-    for (int i = 0; i < activeFansOnSystem; i++) {
-        fanDefaultControlMode[i] = readByte(kFAN_CTRL_MODE_REGS[i]);
-    }
+    for (int i = 0; i < NCT67XX_MAX_NUMFAN; i++) fanControlMode[i] = 1;
 }
 
 ISSuperIONCT67XXFamily* ISSuperIONCT67XXFamily::getDevice(uint16_t *chipIntel){
@@ -101,8 +125,14 @@ ISSuperIONCT67XXFamily* ISSuperIONCT67XXFamily::getDevice(uint16_t *chipIntel){
     
     //verify addr
     IOSleep(100);
-    if(ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER) != devAddr){
-        IOLog("NCT67XX address verify failed");
+    // 0.7.6 (FR-S3): A failed verification or an implausible base address now aborts the
+    // probe (LibreHardwareMonitor LpcIO: address must match on re-read, be >= 0x100 and have
+    // (address & 0xF007) == 0). The old code only logged and went on to do port I/O there.
+    if(ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER) != devAddr ||
+       devAddr < 0x100 || (devAddr & 0xF007) != 0){
+        IOLog("NCT67XX address verify failed (0x%X)\n", devAddr);
+        outb(regport, CHIP_SIO_CLOSE);
+        return nullptr;
     }
     
     IOLog("Chip address: 0x%X\n", devAddr);
@@ -176,41 +206,47 @@ uint32_t ISSuperIONCT67XXFamily::getRPMForFan(int fan){
 }
 
 bool ISSuperIONCT67XXFamily::getFanAutoControlMode(int fan){
-    if(fan < 0 || fan >= activeFansOnSystem) return 0;
+    if(fan < 0 || fan >= activeControlsOnSystem) return true;
     return fanControlMode[fan] != 0;
 }
 
 uint8_t ISSuperIONCT67XXFamily::getFanThrottle(int fan){
-    if(fan < 0 || fan >= activeFansOnSystem) return 0;
+    if(fan < 0 || fan >= activeControlsOnSystem) return 0;
     return fanThrottles[fan];
 }
 
 void ISSuperIONCT67XXFamily::updateFanRPMS(){
    
     for (int i = 0; i < activeFansOnSystem; i++) {
-        int v = (int)readWord(kFAN_RPM_REGS[i]);
+        int v = (int)readWord(rpmRegs[i]);
         fanRPMs[i] = v;
-        //IOLog("fan %d: %d\n", i, (int)v);
     }
 }
 
 void ISSuperIONCT67XXFamily::updateFanControl(){
-    for (int i = 0; i < activeFansOnSystem; i++) {
-        fanControlMode[i] = readByte(kFAN_CTRL_MODE_REGS[i]);
-//        IOLog("fan ctrl %d: %d\n", i, (int)v);
-        
-        fanThrottles[i] = readByte(kFAN_PWMCMD_REGS[i]);
-//        IOLog("fan pwm %d: %d\n", i, (int)v);
+    for (int i = 0; i < activeControlsOnSystem; i++) {
+        fanControlMode[i] = readByte(ctrlModeRegs[i]);
+        // 0.7.6 (FR-S3): Report the PWM actually driven (output register), not the last
+        // manual command, which is stale while the fan is under automatic control.
+        fanThrottles[i] = readByte(pwmOutRegs[i]);
     }
 }
 
 void ISSuperIONCT67XXFamily::overrideFanControl(int fan, uint8_t thr){
-    if(fan < 0 || fan >= activeFansOnSystem) return;
-    writeByte(kFAN_CTRL_MODE_REGS[fan], 0);
-    writeByte(kFAN_PWMCMD_REGS[fan], thr);
+    if(fan < 0 || fan >= activeControlsOnSystem) return;
+    if(!fanRestoreRequired[fan]){
+        fanDefaultControlMode[fan] = readByte(ctrlModeRegs[fan]);
+        fanDefaultPwmCommand[fan] = readByte(pwmCmdRegs[fan]);
+        fanRestoreRequired[fan] = true;
+    }
+    writeByte(ctrlModeRegs[fan], 0);
+    writeByte(pwmCmdRegs[fan], thr);
 }
 
 void ISSuperIONCT67XXFamily::setDefaultFanControl(int fan){
-    if(fan < 0 || fan >= activeFansOnSystem) return;
-    writeByte(kFAN_CTRL_MODE_REGS[fan], fanDefaultControlMode[fan]);
+    if(fan < 0 || fan >= activeControlsOnSystem) return;
+    if(!fanRestoreRequired[fan]) return;
+    writeByte(ctrlModeRegs[fan], fanDefaultControlMode[fan]);
+    writeByte(pwmCmdRegs[fan], fanDefaultPwmCommand[fan]);
+    fanRestoreRequired[fan] = false;
 }

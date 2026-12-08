@@ -89,16 +89,11 @@ void AMDRyzenCPUPMUserClient::stop(IOService *provider){
     IOService::stop(provider);
 }
 
-//this is a meme, not getting the joke? nvm.
-uint64_t multiply_two_numbers(uint64_t number_one, uint64_t number_two){
-    uint64_t number_three = 0;
-    for(uint32_t i = 0; i < number_two; i++){
-        number_three = number_three + number_one;
-    }
-    return number_three;
-}
+// 0.7.6 (FR-U8): The unused multiply_two_numbers() joke helper was removed.
 
 bool AMDRyzenCPUPMUserClient::hasPrivilege(){
+    // 0.7.6 (FR-U1): The provider can already be gone (stop() clears it).
+    if(fProvider == nullptr) return false;
     if(fProvider->disablePrivilegeCheck) return true;
     if(clientHasPrivilege(token, kIOClientPrivilegeAdministrator) == kIOReturnSuccess) return true;
     if(clientAuthorizedByUser) return true;
@@ -134,29 +129,71 @@ bool AMDRyzenCPUPMUserClient::hasPrivilege(){
 IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
                                                  IOExternalMethodDispatch *dispatch,
                                                    OSObject *target, void *reference){
-    
+
+    // 0.7.6 (FR-U1): stop() clears fProvider; a client that is still mid-call
+    // (or calls after the provider stopped) must not dereference NULL.
+    if(fProvider == nullptr || arguments == nullptr)
+        return kIOReturnNotAttached;
+
     if (fProvider->kextloadAlerts) {
         unsigned int rf = 0;
-        
+
         char buf[128];
         snprintf(buf, 128,
                  "Kext alert detected: %d",
                  fProvider->kextloadAlerts);
-        
-        // 0.7.6: When the alert dialog is unavailable, degrade gracefully to a
-        // log message (already printed inside presentAlert), and clear the
-        // counter so every call does not re-spam it. Keep the original behavior
-        // when the alert dialog is available.
-        if(!fProvider->presentAlert("AMDRyzenCPUPowerManagement", buf,
-                                    "Ok", "Ok and Clear Alert", "WTF?", &rf)){
-            fProvider->kextloadAlerts = 0;
-        } else if(rf == 1){
-            fProvider->kextloadAlerts = 0;
-        }
+
+        // 0.7.6 (FR-U2): Show the alert once and clear it whatever the user
+        // clicks. Before, only "Ok and Clear Alert" cleared the counter, so
+        // pressing "Ok" (the default button) re-opened the same blocking
+        // dialog on the very next call -- the app calls several times a second.
+        // When the alert dialog is unavailable presentAlert() already logged it.
+        fProvider->presentAlert("AMDRyzenCPUPowerManagement", buf,
+                                "Ok", "Ok and Clear Alert", "WTF?", &rf);
+        fProvider->kextloadAlerts = 0;
     }
-    
+
+    // 0.7.6 (FR-U3): Every selector that changes hardware state requires the
+    // same privilege as the P-state editor (root, -amdpnopchk, or explicit user
+    // approval via the kernel alert). Before, only selectors 15 and 95-97 were
+    // checked: any local process could change P-state (10), CPB (12), the PM
+    // P-state limit (14, 19) or trigger raw LPC port probing (90).
+    // The check runs before any lock is taken: hasPrivilege() can block on a
+    // user dialog.
+    switch (selector) {
+        case 10: case 12: case 14: case 15: case 19:
+        case 95: case 96: case 97:
+            if(!hasPrivilege())
+                return kIOReturnNotPrivileged;
+            break;
+        case 90:
+            // Only probing (superIO not created yet) touches LPC ports; the
+            // cached answer afterwards is harmless and needs no prompt.
+            if(fProvider->superIO == nullptr && !fProvider->superIOProbed && !hasPrivilege())
+                return kIOReturnNotPrivileged;
+            break;
+        default:
+            break;
+    }
+
     fProvider->registerRequest();
-    
+
+    // 0.7.6 (FR-U7): The Super I/O drivers talk to index/data port pairs; two
+    // concurrent calls (several app windows, or two clients) would interleave
+    // the index and data accesses. Serialize every Super I/O selector, and
+    // stop() takes the same lock before deleting the driver.
+    bool superIOSelector = (selector >= 90 && selector <= 97);
+    if(superIOSelector){
+        if(fProvider->superIOLock == nullptr) return kIOReturnNoResources;
+        IOLockLock(fProvider->superIOLock);
+    }
+    IOReturn result = dispatchSelector(selector, arguments);
+    if(superIOSelector) IOLockUnlock(fProvider->superIOLock);
+    return result;
+}
+
+IOReturn AMDRyzenCPUPMUserClient::dispatchSelector(uint32_t selector, IOExternalMethodArguments *arguments){
+
     switch (selector) {
             
         //Get PStateDef raw values for core 0
@@ -341,6 +378,13 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             if(arguments->scalarInputCount != 1)
                 return kIOReturnBadArgument;
             
+            // 0.7.6 (FR-U4): PStateCtl selects one of the 8 P-states. A larger
+            // value used to be truncated to uint8_t and silently masked with
+            // 0x7 when written, so the cached PStateCtl (read back by selector
+            // 9 and restored on wake) disagreed with what the hardware got.
+            if(arguments->scalarInput[0] >= fProvider->kMSR_PSTATE_LEN)
+                return kIOReturnBadArgument;
+            
             fProvider->PStateCtl = (uint8_t)arguments->scalarInput[0];
             fProvider->applyPowerControl(255);
             break;
@@ -407,18 +451,20 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             
         //Set PStateDef
         case 15: {
-            if(!hasPrivilege())
-                return kIOReturnNotPrivileged;
-            
+            // Privilege is checked in externalMethod() (FR-U3).
             if(arguments->scalarInputCount != 8)
                 return kIOReturnBadArgument;
             
             
-            // Distinct from kIOReturnNotPrivileged above: the write was
-            // attempted but did not survive readback verification. The app
-            // must not report this as a privilege/authorization failure.
-            if(!fProvider->writePstate(arguments->scalarInput))
-                return kIOReturnIOError;
+            // 0.7.6 (FR-K11): writePstate() now reports why it failed:
+            //   kIOReturnBadArgument -- rejected before writing (invalid DfsId,
+            //                           reserved bits, VID outside the firmware's
+            //                           own voltage envelope);
+            //   kIOReturnIOError     -- written but readback verification failed.
+            // Neither is a privilege failure; the app tells them apart.
+            IOReturn wr = fProvider->writePstate(arguments->scalarInput);
+            if(wr != kIOReturnSuccess)
+                return wr;
             
             break;
         }
@@ -426,7 +472,11 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
         //get board info
         case 16: {
             //Let's give that one more try :)
-            if(!fProvider->boardInfoValid)
+            // 0.7.6 (FR-U5): ...but only a few times. Every attempt is an EFI
+            // runtime service call, and this selector is reachable by any
+            // process; on a board without the OpenCore oem-* variables it used
+            // to call into EFI on every single request.
+            if(!fProvider->boardInfoValid && fProvider->boardInfoFetchAttempts < 3)
                 fProvider->fetchOEMBaseBoardInfo();
             
             if(!checkScalarOutput(arguments, 1)) return kIOReturnBadArgument;
@@ -544,9 +594,11 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             //   - negative index (scalarInput is uint64 and may be negative when
             //     converted to int) => out of bounds read.
             // All three are kernel panics triggerable from userspace.
-            int fanIndex = (int)arguments->scalarInput[0];
-            if(fanIndex < 0 || fanIndex >= fProvider->superIO->getNumberOfFans())
+            // 0.7.6 (FR-U9): Compare in 64 bits before narrowing -- a value such
+            // as 0x100000000 used to truncate to (int)0 and pass the check.
+            if(arguments->scalarInput[0] >= (uint64_t)fProvider->superIO->getNumberOfFans())
                 return kIOReturnBadArgument;
+            int fanIndex = (int)arguments->scalarInput[0];
             
             const char *str = fProvider->superIO->getReadableStringForFan(fanIndex);
             // getReadableStringForFan() returns nullptr for an unknown index,
@@ -585,11 +637,6 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             break;
         }
             
-        default: {
-            IOLog("AMDCPUSupportUserClient::externalMethod: invalid method.\n");
-            break;
-        }
-        
         //SMC fan throttles and control mode
         case 94: {
             if(!fProvider->superIO)
@@ -612,10 +659,14 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             if(!fProvider->superIO)
                 return kIOReturnNoDevice;
             
-            if(!hasPrivilege())
-                return kIOReturnNotPrivileged;
-            
             if(arguments->scalarInputCount != 2)
+                return kIOReturnBadArgument;
+            
+            // 0.7.6 (FR-U9): Validate at the user-client boundary like selector
+            // 92 does, instead of relying on every driver's own bounds check;
+            // a PWM value above 255 is rejected rather than truncated.
+            if(arguments->scalarInput[0] >= (uint64_t)fProvider->superIO->getNumberOfFans()
+               || arguments->scalarInput[1] > 0xff)
                 return kIOReturnBadArgument;
             
             int fanSel = (int)arguments->scalarInput[0];
@@ -631,10 +682,11 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             if(!fProvider->superIO)
                 return kIOReturnNoDevice;
             
-            if(!hasPrivilege())
-                return kIOReturnNotPrivileged;
-            
             if(arguments->scalarInputCount != 1)
+                return kIOReturnBadArgument;
+            
+            // 0.7.6 (FR-U9): Same boundary validation as selector 95.
+            if(arguments->scalarInput[0] >= (uint64_t)fProvider->superIO->getNumberOfFans())
                 return kIOReturnBadArgument;
             
             int fanSel = (int)arguments->scalarInput[0];
@@ -649,9 +701,6 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             if(!fProvider->superIO)
                 return kIOReturnNoDevice;
             
-            if(!hasPrivilege())
-                return kIOReturnNotPrivileged;
-            
             if(arguments->scalarInputCount != 1)
                 return kIOReturnBadArgument;
             
@@ -664,6 +713,14 @@ IOReturn AMDRyzenCPUPMUserClient::externalMethod(uint32_t selector, IOExternalMe
             }
             
             break;
+        }
+        
+        // 0.7.6 (FR-U6): An unknown selector is an error. The default case used
+        // to sit in the middle of the switch and fall out to kIOReturnSuccess,
+        // so a client could not tell "unsupported" from "done".
+        default: {
+            IOLog("AMDCPUSupportUserClient::externalMethod: invalid method %u.\n", selector);
+            return kIOReturnUnsupported;
         }
     }
     

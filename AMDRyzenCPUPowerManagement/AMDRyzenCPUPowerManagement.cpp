@@ -3,7 +3,7 @@
 
 OSDefineMetaClassAndStructors(AMDRyzenCPUPowerManagement, IOService);
 
-#define TCTL_OFFSET_TABLE_LEN 6
+// Matches Linux drivers/hwmon/k10temp.c tctl_offset_table (offsets in degC).
 static constexpr const struct tctl_offset tctl_offset_table[] = {
     { 0x17, "AMD Ryzen 5 1600X", 20 },
     { 0x17, "AMD Ryzen 7 1700X", 20 },
@@ -12,6 +12,8 @@ static constexpr const struct tctl_offset tctl_offset_table[] = {
     { 0x17, "AMD Ryzen Threadripper 19", 27 }, /* 19{00,20,50}X */
     { 0x17, "AMD Ryzen Threadripper 29", 27 }, /* 29{20,50,70,90}[W]X */
 };
+// 0.7.6 (FR-K3): Derived from the table instead of a hand-maintained constant.
+static constexpr int TCTL_OFFSET_TABLE_LEN = sizeof(tctl_offset_table) / sizeof(tctl_offset_table[0]);
 
 bool ADDPR(debugEnabled) = false;
 uint32_t ADDPR(debugPrintDelay) = 0;
@@ -119,13 +121,26 @@ retry:
 }
 
 void AMDRyzenCPUPowerManagement::free(){
+    // 0.7.6 (FR-K4 / FR-U7): Release what start() acquired.
+    OSSafeReleaseNULL(fIOPCIDevice);
+    if(superIOLock){
+        IOLockFree(superIOLock);
+        superIOLock = nullptr;
+    }
     IOService::free();
 }
 
 
 bool AMDRyzenCPUPowerManagement::getPCIService(){
     
-    
+    // 0.7.6 (FR-K4): The temperature is read through the SMN index/data pair
+    // at config offsets 0x60/0x64 of the AMD root complex, PCI 00:00.0 -- the
+    // same device Linux uses (arch/x86/kernel/amd_node.c, SMN_INDEX_OFFSET /
+    // SMN_DATA_OFFSET on the host bridge). The old code took whichever
+    // IOPCIDevice the iterator returned first and wrote register 0x60 of it;
+    // on a system where that is not the root complex this pokes a config
+    // register of an unrelated device. It also leaked the matching dictionary
+    // and the iterator, and kept the device without retaining it.
     OSDictionary *matching_dict = serviceMatching("IOPCIDevice");
     if(!matching_dict){
         IOLog("AMDCPUSupport::getPCIService: serviceMatching unable to generate matching dictonary.\n");
@@ -133,26 +148,36 @@ bool AMDRyzenCPUPowerManagement::getPCIService(){
     }
     
     //Wait for PCI services to init.
-    waitForMatchingService(matching_dict);
+    // waitForMatchingService() returns a retained object and does not consume
+    // the dictionary.
+    IOService *first = waitForMatchingService(matching_dict);
+    OSSafeReleaseNULL(first);
     
     OSIterator *service_iter = getMatchingServices(matching_dict);
-    IOPCIDevice *service = 0;
+    matching_dict->release();
     
     if(!service_iter){
         IOLog("AMDCPUSupport::getPCIService: unable to find a matching IOPCIDevice.\n");
         return false;
     }
     
-    while (true){
-        OSObject *obj = service_iter->getNextObject();
-        if(!obj) break;
-        
-        service = OSDynamicCast(IOPCIDevice, obj);
+    IOPCIDevice *service = nullptr;
+    while (OSObject *obj = service_iter->getNextObject()){
+        IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, obj);
+        if(!dev) continue;
+        if(dev->getBusNumber() != 0 || dev->getDeviceNumber() != 0 || dev->getFunctionNumber() != 0)
+            continue;
+        if(dev->configRead16(kIOPCIConfigVendorID) != kAMDPCIVendorID)
+            continue;
+        service = dev;
         break;
     }
     
+    if(service) service->retain();
+    service_iter->release();
+    
     if(!service){
-        IOLog("AMDCPUSupport::getPCIService: unable to get IOPCIDevice on host system.\n");
+        IOLog("AMDCPUSupport::getPCIService: AMD root complex (PCI 00:00.0) not found.\n");
         return false;
     }
     
@@ -167,11 +192,13 @@ bool AMDRyzenCPUPowerManagement::getPCIService(){
 static bool pstateDefinitionValid(uint64_t def);
 static bool pstateTableHasValidEntry(const uint64_t *table);
 
-void AMDRyzenCPUPowerManagement::initWorkLoop() {
-    IOLog("AMDCPUSupport::startWorkLoop setting up timer");
+bool AMDRyzenCPUPowerManagement::initWorkLoop() {
+    IOLog("AMDCPUSupport::startWorkLoop setting up timer\n");
     
     timerEvent_main = IOTimerEventSource::timerEventSource(this, [](OSObject *object, IOTimerEventSource *sender) {
         AMDRyzenCPUPowerManagement *provider = OSDynamicCast(AMDRyzenCPUPowerManagement, object);
+        // 0.7.6 (FR-K5): OSDynamicCast can return NULL; never dereference it.
+        if(provider == nullptr) return;
 
         if(provider->wakePstateVerifyPending){
             provider->wakePstateVerifyPending = false;
@@ -396,6 +423,10 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
                 IOLog("AMDCPUSupport::initWorkLoop: P-state dump retries exhausted, keeping last-good table\n");
         }
         
+        // 0.7.6 (FR-K11): Snapshot the firmware P-state table once, as soon as
+        // a valid table has been read (outside the barrier).
+        provider->captureFirmwarePstate();
+        
         //Read stats from package.
         provider->updatePackageTemp();
         provider->updatePackageEnergy();
@@ -423,6 +454,7 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
     
     timerEvent_tempe = IOTimerEventSource::timerEventSource(this, [](OSObject *object, IOTimerEventSource *sender) {
         AMDRyzenCPUPowerManagement *provider = OSDynamicCast(AMDRyzenCPUPowerManagement, object);
+        if(provider == nullptr) return;   // 0.7.6 (FR-K5)
         
         int next_samp = provider->tempNextSample;
         float t = provider->getPackageTemp();
@@ -431,6 +463,21 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
         
         sender->setTimeoutMS(HF_TEMP_SAMPLE_PERIOD);
     });
+    
+    // 0.7.6 (FR-K5): Allocation failures used to be dereferenced right below.
+    if(!timerEvent_main || !timerEvent_tempe){
+        IOLog("AMDCPUSupport::initWorkLoop: failed to create timer event sources\n");
+        OSSafeReleaseNULL(timerEvent_main);
+        OSSafeReleaseNULL(timerEvent_tempe);
+        return false;
+    }
+    
+    if(workLoop->addEventSource(timerEvent_main) != kIOReturnSuccess
+       || workLoop->addEventSource(timerEvent_tempe) != kIOReturnSuccess){
+        IOLog("AMDCPUSupport::initWorkLoop: failed to add timer event sources\n");
+        teardownWorkLoop();
+        return false;
+    }
     
     registerService();
     
@@ -447,21 +494,36 @@ void AMDRyzenCPUPowerManagement::initWorkLoop() {
     // Reuse the mechanism already introduced by O24: the first sample only
     // establishes the baseline and produces no reading.
     pwrNeedRebaseline = true;
-    workLoop->addEventSource(timerEvent_main);
-    workLoop->addEventSource(timerEvent_tempe);
     timerEvent_main->setTimeoutMS(1);
     timerEvent_tempe->setTimeoutMS(HF_TEMP_SAMPLE_PERIOD);
+    return true;
+}
+
+// 0.7.6 (FR-K6): Cancel, detach and release both timers and the work loop.
+// stop() used to handle only timerEvent_main and leaked timerEvent_tempe and
+// the work loop.
+void AMDRyzenCPUPowerManagement::teardownWorkLoop() {
+    IOTimerEventSource *timers[] = { timerEvent_main, timerEvent_tempe };
+    for(IOTimerEventSource *t : timers){
+        if(t == nullptr) continue;
+        t->cancelTimeout();
+        if(workLoop) workLoop->removeEventSource(t);
+    }
+    OSSafeReleaseNULL(timerEvent_main);
+    OSSafeReleaseNULL(timerEvent_tempe);
+    OSSafeReleaseNULL(workLoop);
 }
 
 void AMDRyzenCPUPowerManagement::stopWorkLoop() {
 //    IOLog("AMDCPUSupport::startWorkLoop stopping timer");
 
-    
+    if(workLoop == nullptr) return;   // 0.7.6 (FR-K5)
     workLoop->disableAllEventSources();
     serviceInitialized = false;
 }
 
 void AMDRyzenCPUPowerManagement::resumeWorkLoop() {
+    if(workLoop == nullptr) return;   // 0.7.6 (FR-K5)
     workLoop->enableAllEventSources();
 }
 
@@ -474,6 +536,14 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     }
     
     disablePrivilegeCheck = checkKernelArgument("-amdpnopchk");
+    
+    // 0.7.6 (FR-U7): Super I/O access lock (freed in free()).
+    superIOLock = IOLockAlloc();
+    if(!superIOLock){
+        IOLog("AMDCPUSupport::start failed to allocate lock\n");
+        IOService::stop(provider);
+        return false;
+    }
     
     uint32_t cpuid_eax = 0;
     uint32_t cpuid_ebx = 0;
@@ -492,7 +562,11 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     
     CPUInfo::getCpuid(1, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
     cpuFamily = ((cpuid_eax >> 20) & 0xff) + ((cpuid_eax >> 8) & 0xf);
-    cpuModel = ((cpuid_eax >> 16) & 0xf) + ((cpuid_eax >> 4) & 0xf);
+    // 0.7.6 (FR-K1): DisplayModel = (ExtModel << 4) | BaseModel for families
+    // >= 6 (Linux arch/x86/lib/cpu.c __x86_model()). The old code *added* the
+    // two nibbles, so e.g. Rembrandt (19h, model 44h) was reported as 08h.
+    // (Family really is BaseFamily + ExtFamily, as above.)
+    cpuModel = (((cpuid_eax >> 16) & 0xf) << 4) | ((cpuid_eax >> 4) & 0xf);
     
     //Only 17h Family are supported offically by now.
     // EDIT: add check bypass for 19h Zen 3 processors
@@ -521,7 +595,9 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     CPUInfo::getCpuid(0x00000005, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
     IOLog("AMDCPUSupport::start CPUID MWait: %X %X %X %X\n", cpuid_eax, cpuid_ebx, cpuid_ecx, cpuid_edx);
     
-    uint32_t nameString[12]{};
+    // 0.7.6 (FR-K2): 13 words, so the 48-byte brand string is always NUL
+    // terminated for the %s / strstr() below even if CPUID fills all 48 bytes.
+    uint32_t nameString[13]{};
     CPUInfo::getCpuid(0x80000002, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
     nameString[0] = cpuid_eax; nameString[1] = cpuid_ebx; nameString[2] = cpuid_ecx; nameString[3] = cpuid_edx;
     CPUInfo::getCpuid(0x80000003, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
@@ -529,12 +605,12 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     CPUInfo::getCpuid(0x80000004, 0, &cpuid_eax, &cpuid_ebx, &cpuid_ecx, &cpuid_edx);
     nameString[8] = cpuid_eax; nameString[9] = cpuid_ebx; nameString[10] = cpuid_ecx; nameString[11] = cpuid_edx;
     
-    IOLog("AMDCPUSupport::start Processor: %s))\n", (char*)nameString);
+    IOLog("AMDCPUSupport::start Processor: %s\n", (char*)nameString);
     
     //Check tctl temperature offset
     for(int i = 0; i < TCTL_OFFSET_TABLE_LEN; i++){
         const TempOffset *to = tctl_offset_table + i;
-        if(cpuFamily == to->model && strstr((char*)nameString, to->id)){
+        if(cpuFamily == to->family && strstr((char*)nameString, to->id)){
             
             tempOffset = (float)to->offset;
             break;
@@ -579,6 +655,7 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     IOLog("AMDCPUSupport::start trying to init PCI service...\n");
     if(!getPCIService()){
         IOLog("AMDCPUSupport::start no PCI support found, failing...\n");
+        IOService::stop(provider);
         return false;
     }
     
@@ -594,7 +671,8 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     }
 
     void *_kunc_alert = pmRyzen_symtable._KUNCUserNotificationDisplayAlert;
-    IOLog("kunc_alert %p\n", kunc_alert);
+    // 0.7.6 (FR-K9): Log the resolved symbol, not the still-unassigned member.
+    IOLog("kunc_alert %p\n", _kunc_alert);
     if(!_kunc_alert){
         IOLog("AMDCPUSupport::start WARN: Can't find _KUNCUserNotificationDisplayAlert.\n");
     } else {
@@ -639,6 +717,7 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
     // fails instead, and the App reports that the kext is not loaded.
     if(!pmRyzen_init(this)){
         IOLog("AMDCPUSupport::start failed: PM registration unavailable\n");
+        IOService::stop(provider);
         return false;
     }
     
@@ -655,14 +734,23 @@ bool AMDRyzenCPUPowerManagement::start(IOService *provider){
         // callback on the XNU side (pointing at a half-initialized object whose
         // pmRyzen_cpus[] is all zeros) => unregister it explicitly.
         pmRyzen_stop();
+        IOService::stop(provider);
         return false;
     }
 
     IOLog("AMDCPUSupport::start, Physical Count: %u, Logical Count %u.\n",
               totalNumberOfPhysicalCores, totalNumberOfLogicalCores);
 
+    // 0.7.6 (FR-K5): IOWorkLoop::workLoop() can fail; it used to be
+    // dereferenced unconditionally inside initWorkLoop().
     workLoop = IOWorkLoop::workLoop();
-    initWorkLoop();
+    if(!workLoop || !initWorkLoop()){
+        IOLog("AMDCPUSupport::start failed: unable to set up the work loop\n");
+        teardownWorkLoop();
+        pmRyzen_stop();
+        IOService::stop(provider);
+        return false;
+    }
 
 	// Whether to disable CPB at init time
     uint8_t customValue = 0;
@@ -712,18 +800,22 @@ void AMDRyzenCPUPowerManagement::stop(IOService *provider){
     
     IOLog("AMDCPUSupport stopped\n");
     
+    // 0.7.6 (FR-K6): Full teardown (both timers and the work loop), and the
+    // Super I/O driver is restored/deleted under its lock and the pointer
+    // cleared, so a user client call racing with stop() cannot use it.
     stopWorkLoop();
-    timerEvent_main->cancelTimeout();
-    workLoop->removeEventSource(timerEvent_main);
-    timerEvent_main->release();
+    teardownWorkLoop();
     
+    if(superIOLock) IOLockLock(superIOLock);
     if(superIO){
         for (int i = 0; i < superIO->getNumberOfFans(); i++) {
             superIO->setDefaultFanControl(i);
         }
 
         delete superIO;
+        superIO = nullptr;
     }
+    if(superIOLock) IOLockUnlock(superIOLock);
 
     PMstop();
 
@@ -789,18 +881,40 @@ IOReturn AMDRyzenCPUPowerManagement::setPowerState(unsigned long powerStateOrdin
 }
 
 void AMDRyzenCPUPowerManagement::fetchOEMBaseBoardInfo(){
-    auto efiRT = EfiRuntimeServices::get();
-    uint32_t att = 0;
-    uint64_t sizee = BASEBOARD_STRING_MAX;
-    uint64_t efistat;
-    efistat = efiRT->getVariable(OC_OEM_VENDOR_VARIABLE_NAME, &EfiRuntimeServices::LiluVendorGuid,
-                                 &att, &sizee, boardVender);
+    // 0.7.6 (FR-K8 / FR-U5):
+    //  - count attempts (the user client may retry a bounded number of times);
+    //  - EfiRuntimeServices::get() returns nullptr when Lilu has no EFI runtime
+    //    services; it was dereferenced unconditionally;
+    //  - take the wrapper lock and put() it back, as kern_efi.hpp requires;
+    //  - both variables must be read successfully (the vendor status used to be
+    //    ignored), and both strings are always NUL terminated;
+    //  - log "vendor board" in that order (it printed name then vendor).
+    if(boardInfoFetchAttempts < UINT8_MAX) boardInfoFetchAttempts++;
     
-    sizee = BASEBOARD_STRING_MAX;
-    efistat = efiRT->getVariable(OC_OEM_BOARD_VARIABLE_NAME, &EfiRuntimeServices::LiluVendorGuid,
-                                 &att, &sizee, boardName);
-    boardInfoValid = efistat == EFI_SUCCESS;
-    IOLog("MB: %s %s\n", boardName, boardVender);
+    auto efiRT = EfiRuntimeServices::get(true);
+    if(!efiRT){
+        IOLog("AMDCPUSupport: EFI runtime services unavailable, no board info\n");
+        boardInfoValid = false;
+        return;
+    }
+    
+    uint32_t att = 0;
+    uint64_t sizeVendor = BASEBOARD_STRING_MAX;
+    uint64_t statVendor = efiRT->getVariable(OC_OEM_VENDOR_VARIABLE_NAME, &EfiRuntimeServices::LiluVendorGuid,
+                                             &att, &sizeVendor, boardVender);
+    
+    uint64_t sizeBoard = BASEBOARD_STRING_MAX;
+    uint64_t statBoard = efiRT->getVariable(OC_OEM_BOARD_VARIABLE_NAME, &EfiRuntimeServices::LiluVendorGuid,
+                                            &att, &sizeBoard, boardName);
+    efiRT->put();
+    
+    boardVender[statVendor == EFI_SUCCESS && sizeVendor < BASEBOARD_STRING_MAX ? sizeVendor : BASEBOARD_STRING_MAX] = '\0';
+    boardName[statBoard == EFI_SUCCESS && sizeBoard < BASEBOARD_STRING_MAX ? sizeBoard : BASEBOARD_STRING_MAX] = '\0';
+    if(statVendor != EFI_SUCCESS) boardVender[0] = '\0';
+    if(statBoard != EFI_SUCCESS) boardName[0] = '\0';
+    
+    boardInfoValid = (statVendor == EFI_SUCCESS && statBoard == EFI_SUCCESS);
+    IOLog("MB: %s %s\n", boardVender, boardName);
 }
 
 bool AMDRyzenCPUPowerManagement::read_msr(uint32_t addr, uint64_t *value){
@@ -869,7 +983,18 @@ bool AMDRyzenCPUPowerManagement::presentAlert(const char *title, const char *bod
 void AMDRyzenCPUPowerManagement::registerRequest(){
     uint32_t now = (uint32_t)(getCurrentTimeNs() / 1000000);
     
-    estimatedRequestTimeInterval = now - timeOfLastMissedRequest;
+    // 0.7.6 (FR-K10): The app issues a burst of several calls per refresh
+    // (metrics, load, P-state table, ...). Each call used to count as its own
+    // "request", so the measured interval was ~0 ms and the work loop was
+    // pinned at its 50 ms floor -- an all-core, interrupts-disabled rendezvous
+    // 20 times a second for as long as any window was open. Calls closer than
+    // kRequestBurstWindowMs belong to the same refresh and are coalesced, so the
+    // tick follows the client's real refresh rate (still clamped to 50-1200 ms).
+    static constexpr uint32_t kRequestBurstWindowMs = 25;
+    uint32_t sinceLast = now - timeOfLastMissedRequest;
+    if(timeOfLastMissedRequest != 0 && sinceLast < kRequestBurstWindowMs) return;
+    
+    estimatedRequestTimeInterval = sinceLast;
     timeOfLastMissedRequest = now;
 }
 
@@ -954,8 +1079,16 @@ void AMDRyzenCPUPowerManagement::updateInstructionDelta(uint8_t cpu_num){
         return;
     
     
-    //Skip if overflowed
-    if(lastInstructionDelta_perCore[cpu_num] > insCount) return;
+    // 0.7.6 (FR-K7): The counter went backwards (64-bit wrap, or the counter
+    // was reset, e.g. across sleep when HWCR.IRPerfEn is re-armed). The old
+    // code returned without updating the baseline, so the delta stayed frozen
+    // until the counter climbed past the stale pre-reset value again.
+    // Re-baseline and report no work for this interval instead.
+    if(lastInstructionDelta_perCore[cpu_num] > insCount){
+        lastInstructionDelta_perCore[cpu_num] = insCount;
+        instructionDelta_perCore[cpu_num] = 0;
+        return;
+    }
     
 //    uint64_t delta = insCount - lastInstructionDelta_perCore[cpu_num];
     instructionDelta_perCore[cpu_num] = insCount - lastInstructionDelta_perCore[cpu_num];
@@ -1278,7 +1411,86 @@ bool AMDRyzenCPUPowerManagement::verifyWakePstate(){
     return verifyPstateTable(sleepState.pstate, false);
 }
 
-bool AMDRyzenCPUPowerManagement::writePstate(const uint64_t *buf){
+// 0.7.6 (FR-K11): P-state definition sanity checks.
+//
+// Bit layout and valid encodings follow coreboot (src/soc/amd/*/include/soc/msr.h,
+// common/block/cpu/tsc/cpufreq_17_19.c, svi2.c, svi3.c), families 17h/19h:
+//   [7:0] CpuFid, [13:8] CpuDfsId, [21:14] CpuVid[7:0], [29:22] IddValue,
+//   [31:30] IddDiv, [32] CpuVid[8] (SVI3 parts only), [63] PstateEn.
+//   Valid CpuDfsId: 08h..1Ah, or an even value in 1Bh..3Eh.
+// The VID direction differs between SVI2 (higher VID = lower voltage) and SVI3
+// (higher VID = higher voltage), so the voltage check is direction-agnostic:
+// every VID written must lie inside the [min, max] VID range of the firmware's
+// own valid P-states. That forbids raising the voltage above what firmware ever
+// uses for any P-state (and dropping below its lowest P-state voltage), whatever
+// the interface.
+static constexpr uint64_t kPstateReservedMask = 0x7FFFFFFE00000000ULL; // bits 62:33
+
+static inline uint32_t pstateVid(uint64_t def){
+    return (uint32_t)((def >> 14) & 0xff) | (uint32_t)(((def >> 32) & 0x1) << 8);
+}
+
+static inline bool pstateDfsIdValid(uint32_t dfs){
+    if(dfs >= 0x08 && dfs <= 0x1A) return true;
+    return dfs > 0x1A && dfs <= 0x3E && (dfs & 0x1) == 0;
+}
+
+void AMDRyzenCPUPowerManagement::captureFirmwarePstate(){
+    if(firmwarePstateValid) return;
+    // Still retrying the boot-time read: the cache may be incomplete.
+    if(pstateDumpPending) return;
+    if(!pstateTableHasValidEntry(PStateDef_perCore)) return;
+    memcpy(firmwarePstateDef, PStateDef_perCore, sizeof(firmwarePstateDef));
+    firmwarePstateValid = true;
+}
+
+IOReturn AMDRyzenCPUPowerManagement::validatePstateWrite(const uint64_t *buf){
+    // Make sure the reference is taken before the first user write can change
+    // the cache it is taken from.
+    captureFirmwarePstate();
+    if(!firmwarePstateValid){
+        IOLog("AMDCPUSupport::writePstate: firmware P-state table not read yet, write refused\n");
+        return kIOReturnNotReady;
+    }
+    
+    uint32_t vidMin = UINT32_MAX, vidMax = 0;
+    for(uint32_t i = 0; i < kMSR_PSTATE_LEN; i++){
+        if(!pstateDefinitionValid(firmwarePstateDef[i])) continue;
+        uint32_t vid = pstateVid(firmwarePstateDef[i]);
+        if(vid < vidMin) vidMin = vid;
+        if(vid > vidMax) vidMax = vid;
+    }
+    if(vidMin > vidMax) return kIOReturnNotReady;
+    
+    for(uint32_t i = 0; i < kMSR_PSTATE_LEN; i++){
+        uint64_t def = buf[i];
+        // Entries that fail the basic check are skipped by writePstate() (the
+        // MSR keeps its current value), so they need no further validation.
+        if(!pstateDefinitionValid(def)) continue;
+        
+        if((def & kPstateReservedMask) != (firmwarePstateDef[i] & kPstateReservedMask)){
+            IOLog("AMDCPUSupport::writePstate: P%u reserved bits changed, write refused\n", i);
+            return kIOReturnBadArgument;
+        }
+        uint32_t dfs = (uint32_t)((def >> 8) & 0x3f);
+        if(!pstateDfsIdValid(dfs)){
+            IOLog("AMDCPUSupport::writePstate: P%u CpuDfsId 0x%X is not a valid divisor, write refused\n", i, dfs);
+            return kIOReturnBadArgument;
+        }
+        uint32_t vid = pstateVid(def);
+        if(vid < vidMin || vid > vidMax){
+            IOLog("AMDCPUSupport::writePstate: P%u VID 0x%X outside the firmware range 0x%X-0x%X, write refused\n",
+                  i, vid, vidMin, vidMax);
+            return kIOReturnBadArgument;
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn AMDRyzenCPUPowerManagement::writePstate(const uint64_t *buf){
+    IOReturn valid = validatePstateWrite(buf);
+    if(valid != kIOReturnSuccess) return valid;
+    
     struct Args {
         AMDRyzenCPUPowerManagement* provider;
         const uint64_t* buf;
@@ -1297,15 +1509,15 @@ bool AMDRyzenCPUPowerManagement::writePstate(const uint64_t *buf){
         }
     }, nullptr, &args);
 
-    if(!args.writeOk) return false;
-    if(!verifyPstateTable(buf, true)) return false;
+    if(!args.writeOk) return kIOReturnIOError;
+    if(!verifyPstateTable(buf, true)) return kIOReturnIOError;
     // Drop the boot-dump retry state only after the new table is verified:
     // a failed user write must not cancel a pending re-dump of last-good.
     pstateDumpPending = false;
     pstateDumpRetryExhausted = false;
     wakePstateRestorePending = false;
     wakePstateVerifyPending = false;
-    return true;
+    return kIOReturnSuccess;
 }
 
 bool AMDRyzenCPUPowerManagement::restoreWakeState(){
@@ -1360,6 +1572,12 @@ bool AMDRyzenCPUPowerManagement::restoreWakeState(){
 }
 
 bool AMDRyzenCPUPowerManagement::initSuperIO(uint16_t *chipIntel){
+    
+    if(superIOProbed){
+        *chipIntel = savedSMCChipIntel;
+        return superIO != nullptr;
+    }
+    superIOProbed = true;
     
     superIO = nullptr;
     if(!superIO) superIO = ISSuperIONCT668X::getDevice(&savedSMCChipIntel);

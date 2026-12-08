@@ -20,6 +20,12 @@
 
 
 #define NCT668X_MAX_NUMFAN 16
+// 0.7.6 (FR-S2): Only 8 PWM outputs exist (Linux nct6683.c NCT6683_NUM_REG_PWM); the
+// 0xa28 + n command registers past n = 7 belong to something else.
+#define NCT668X_MAX_NUMPWM 8
+// 0.7.6 (FR-S2): The hardware monitor is reached through EC port 1, at base + 4
+// (Linux nct6683.c IOREGION_OFFSET, LibreHardwareMonitor EC_SPACE_*_REGISTER_OFFSET 0x04-0x06).
+#define NCT668X_EC_PORT_OFFSET 4
 
 #define CHIP_SIO_OPEN 0x87
 #define CHIP_SIO_CLOSE 0xaa
@@ -37,6 +43,8 @@
 #define FAN_PWMCMD_REGS(x) (0xa28 + (x))
 #define FAN_PWM_REGS(x) (0x160 + (x))
 
+// Bit n set = PWM output n under manual (host) control (LibreHardwareMonitor Nct677X.cs).
+#define FAN_CTRL_MODE_REG 0xa00
 #define FAN_CFG_CTRL_REG 0xa01
 #define FAN_CFG_REQ      0x80
 #define FAN_CFG_DONE     0x40
@@ -54,9 +62,9 @@ public:
     
     ISSuperIONCT668X(int psel, uint16_t addr, uint16_t chipIntel);
     
-    int fanRPMs[NCT668X_MAX_NUMFAN];
-    uint8_t fanThrottles[NCT668X_MAX_NUMFAN];
-    uint8_t fanControlMode[NCT668X_MAX_NUMFAN];
+    int fanRPMs[NCT668X_MAX_NUMFAN]{};
+    uint8_t fanThrottles[NCT668X_MAX_NUMFAN]{};
+    uint8_t fanControlMode[NCT668X_MAX_NUMFAN]{};
     
     int activeFansOnSystem = 0;
     
@@ -79,7 +87,11 @@ private:
     int lpcPortSel = 0;
     
     uint16_t chipAddr = 0;
-    uint8_t fanDefaultControlMode[NCT668X_MAX_NUMFAN];
+    // 0.7.6 (FR-S2): Firmware state saved before the first override of each PWM output,
+    // restored by setDefaultFanControl() (LibreHardwareMonitor Save/RestoreDefaultFanControl).
+    uint8_t fanDefaultControlMode[NCT668X_MAX_NUMPWM]{};
+    uint8_t fanDefaultPwmCommand[NCT668X_MAX_NUMPWM]{};
+    bool fanRestoreRequired[NCT668X_MAX_NUMPWM]{};
     
     uint8_t readByte(uint16_t addr);
     uint16_t readWord(uint16_t addr);

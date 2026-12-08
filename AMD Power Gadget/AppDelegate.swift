@@ -8,7 +8,8 @@
 import Cocoa
 import ServiceManagement
 
-@NSApplicationMain
+// 0.7.6 (FR-AS2): The entry point is main.swift (it handles the elevated AsusSMC write
+// before AppKit starts); Main.storyboard still instantiates this delegate.
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     var mbController: StatusbarController?
@@ -41,6 +42,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return ViewController.activeSelf != nil
             || PowerToolViewController.activeSelf != nil
             || SystemMonitorViewController.activeSelf != nil
+            || AsusControlViewController.activeSelf != nil
     }
     
     static func updateDockIcon() {
@@ -61,6 +63,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     @IBAction func sysmonitor(_ sender: Any) {
         SystemMonitorViewController.launch()
+    }
+    
+    @objc func asusControls(_ sender: Any) {
+        AsusControlViewController.launch(forceFocus: true)
+    }
+    
+    /// 0.7.6 (FR-AS3): On ASUS laptops running AsusSMC, add "ASUS Controls…" to the main
+    /// menu, right after the item that opens the fan window.
+    private func addAsusMenuItem() {
+        guard AsusSMC.shared.isLoaded, let mainMenu = NSApp.mainMenu else { return }
+        func find(in menu: NSMenu) -> (NSMenu, Int)? {
+            for (index, item) in menu.items.enumerated() {
+                if item.action == #selector(sysmonitor(_:)) { return (menu, index) }
+                if let submenu = item.submenu, let hit = find(in: submenu) { return hit }
+            }
+            return nil
+        }
+        let item = NSMenuItem(title: NSLocalizedString("ASUS Controls…", comment: "Menu item opening the ASUS charge limit and fan curve window"),
+                              action: #selector(asusControls(_:)), keyEquivalent: "")
+        item.target = self
+        if let (menu, index) = find(in: mainMenu) {
+            menu.insertItem(item, at: index + 1)
+        } else if let firstMenu = mainMenu.items.first?.submenu {
+            firstMenu.addItem(item)
+        }
     }
     
     func applicationDidFinishLaunching(_ aNotification: Notification) {
@@ -85,6 +112,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         applyStatusBarSwitch(enabled: sb)
         applyAppearanceSwitch(translucency: useTran)
+        addAsusMenuItem()
         
         
         if !sb {

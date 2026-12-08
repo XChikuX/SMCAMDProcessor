@@ -14,20 +14,33 @@ ISSuperIOIT86XXEFamily::ISSuperIOIT86XXEFamily(int psel, uint16_t addr, uint16_t
 
     switch (chipIntel)
     {
+        case CHIP_IT8665E:
+            pwmCtrlRegs = kFAN_PWM_CTRL_REGS_8665;
+            activeFansOnSystem = 5;
+            break;
         case CHIP_IT8688E:
         case CHIP_IT8686E:
-        case CHIP_IT8665E:
         default:
             activeFansOnSystem = 5;
             break;
     }
+    for (int i = 0; i < IT86XXE_MAX_NUMFAN; i++)
+        fanControlMode[i] = 1;
+}
 
-    // backup default ctrl mode
-    for (int i = 0; i < activeFansOnSystem; i++)
-    {
-        fanDefaultControlMode[i] = readByte(kFAN_PWM_CTRL_REGS[i]);
-        fanDefaultExtControlMode[i] = readByte(kFAN_PWM_CTRL_EXT_REGS[i]);
-    }
+// 0.7.6 (FR-S4): Leave configuration mode the way LibreHardwareMonitor IT87Exit() does:
+// write 0x02 to configuration-control register 0x02 (not for the secondary port 0x4E).
+// The old code only selected register 0x02 and never wrote it, leaving the chip in
+// configuration mode.
+static void it87Exit(int portSel)
+{
+    if (ISLPCPort::kREGISTER_PORTS[portSel] != 0x4E)
+        ISLPCPort::writeByte(portSel, 0x02, 0x02);
+}
+
+static bool it87AddressValid(uint16_t address, uint16_t verify)
+{
+    return address == verify && address >= 0x100 && (address & 0xF007) == 0;
 }
 
 ISSuperIOIT86XXEFamily* ISSuperIOIT86XXEFamily::getDevice(uint16_t* chipIntel)
@@ -84,10 +97,7 @@ ISSuperIOIT86XXEFamily* ISSuperIOIT86XXEFamily::getDevice(uint16_t* chipIntel)
         else
         {
             // close port
-            if (regport != 0x4E)
-            {
-                outb(regport, 0x02);
-            }
+            it87Exit(portSel);
         }
     }
 
@@ -102,25 +112,29 @@ ISSuperIOIT86XXEFamily* ISSuperIOIT86XXEFamily::getDevice(uint16_t* chipIntel)
 
     // verify addr
     IOSleep(100);
-    if (ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER) != devAddr)
-    {
-        IOLog("IT%X%XE address verify failed", deviceID, revision);
-    }
+    uint16_t devAddrVerify = ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER);
 
     ISLPCPort::select(portSel, CHIP_GPIO_LDN);
     uint16_t gpioAddress = ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER + 2);
 
     // verify gpio addr
     IOSleep(100);
-    if (ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER + 2) != gpioAddress)
-    {
-        IOLog("IT%X%XE gpio address verify failed", deviceID, revision);
-    }
+    uint16_t gpioAddressVerify = ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER + 2);
 
     // close port
-    if (regport != 0x4E)
+    it87Exit(portSel);
+
+    // 0.7.6 (FR-S4): Abort on a failed verification or an implausible base address, as
+    // LibreHardwareMonitor LpcIO does, instead of logging and doing port I/O there anyway.
+    if (!it87AddressValid(devAddr, devAddrVerify))
     {
-        outb(regport, 0x02);
+        IOLog("IT%X%XE address verify failed (0x%X)\n", deviceID, revision, devAddr);
+        return nullptr;
+    }
+    if (!it87AddressValid(gpioAddress, gpioAddressVerify))
+    {
+        IOLog("IT%X%XE gpio address verify failed (0x%X)\n", deviceID, revision, gpioAddress);
+        return nullptr;
     }
 
     return new ISSuperIOIT86XXEFamily(portSel, devAddr, *chipIntel);  //TODO: Add GPIO Addr
@@ -165,7 +179,7 @@ uint32_t ISSuperIOIT86XXEFamily::getRPMForFan(int fan)
 bool ISSuperIOIT86XXEFamily::getFanAutoControlMode(int fan)
 {
     if (fan < 0 || fan >= activeFansOnSystem)
-        return 0;
+        return true;
     return fanControlMode[fan] != 0;
 }
 
@@ -173,7 +187,7 @@ uint8_t ISSuperIOIT86XXEFamily::getFanThrottle(int fan)
 {
     if (fan < 0 || fan >= activeFansOnSystem)
         return 0;
-    return fanControlMode[fan];
+    return fanThrottles[fan];
 }
 
 void ISSuperIOIT86XXEFamily::updateFanRPMS()
@@ -198,27 +212,50 @@ void ISSuperIOIT86XXEFamily::updateFanControl()
 {
     for (int i = 0; i < activeFansOnSystem; i++)
     {
-        fanControlMode[i] = readByte(kFAN_PWM_CTRL_EXT_REGS[i]);
+        fanControlMode[i] = (readByte(pwmCtrlRegs[i]) & 0x80) ? 1 : 0;
+        fanThrottles[i] = readByte(kFAN_PWM_CTRL_EXT_REGS[i]);
     }
 }
 
+// 0.7.6 (FR-S4): Sequence from LibreHardwareMonitor IT87XX.SetControl(): save the defaults
+// once, set the FAN_MAIN_CTRL enable bit only for outputs 0-2 (bits 3+ of 0x13 are not fan
+// enables), clear the automatic bit of PWM_CTRL, write the duty to the EXT register.
 void ISSuperIOIT86XXEFamily::overrideFanControl(int fan, uint8_t thr)
 {
     if (fan < 0 || fan >= activeFansOnSystem)
         return;
-    writeByte(kFAN_MAIN_CTRL_REG, (readByte(kFAN_MAIN_CTRL_REG) | (1 << fan)));
-    writeByte(kFAN_PWM_CTRL_REGS[fan], (fanDefaultControlMode[fan] & 0x7F));
+    if (!fanRestoreRequired[fan])
+    {
+        fanDefaultControlMode[fan] = readByte(pwmCtrlRegs[fan]);
+        fanDefaultExtControlMode[fan] = readByte(kFAN_PWM_CTRL_EXT_REGS[fan]);
+        if (fan < kFAN_MAIN_CTRL_OUTPUTS)
+            fanDefaultMainCtrlEnabled[fan] = (readByte(kFAN_MAIN_CTRL_REG) & (1 << fan)) != 0;
+        fanRestoreRequired[fan] = true;
+    }
+    if (fan < kFAN_MAIN_CTRL_OUTPUTS && !fanDefaultMainCtrlEnabled[fan])
+        writeByte(kFAN_MAIN_CTRL_REG, (readByte(kFAN_MAIN_CTRL_REG) | (1 << fan)));
+    writeByte(pwmCtrlRegs[fan], (fanDefaultControlMode[fan] & 0x7F));
     writeByte(kFAN_PWM_CTRL_EXT_REGS[fan], thr);
 }
 
+// 0.7.6 (FR-S4): LibreHardwareMonitor RestoreDefaultFanPwmControl(): only for outputs that
+// were overridden, and the FAN_MAIN_CTRL bit is flipped back only if it differs from the
+// saved value. The old code double-XORed the bit on every call (a no-op that never put the
+// bit back) and also touched bits 3/4, which are not fan enables.
 void ISSuperIOIT86XXEFamily::setDefaultFanControl(int fan)
 {
     if (fan < 0 || fan >= activeFansOnSystem)
         return;
-    writeByte(kFAN_MAIN_CTRL_REG, (readByte(kFAN_MAIN_CTRL_REG) ^ (1 << fan)));
-    writeByte(kFAN_MAIN_CTRL_REG,
-              (readByte(kFAN_MAIN_CTRL_REG) ^
-               (1 << fan)));  // Fan 0 only goes back to auto mode when MAIN_CTRL_REG is switched twice
-    writeByte(kFAN_PWM_CTRL_REGS[fan], fanDefaultControlMode[fan]);
+    if (!fanRestoreRequired[fan])
+        return;
+    writeByte(pwmCtrlRegs[fan], fanDefaultControlMode[fan]);
+    if (fan < kFAN_MAIN_CTRL_OUTPUTS)
+    {
+        uint8_t value = readByte(kFAN_MAIN_CTRL_REG);
+        bool isEnabled = (value & (1 << fan)) != 0;
+        if (isEnabled != fanDefaultMainCtrlEnabled[fan])
+            writeByte(kFAN_MAIN_CTRL_REG, (uint8_t)(value ^ (1 << fan)));
+    }
     writeByte(kFAN_PWM_CTRL_EXT_REGS[fan], fanDefaultExtControlMode[fan]);
+    fanRestoreRequired[fan] = false;
 }

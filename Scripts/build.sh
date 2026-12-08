@@ -22,7 +22,13 @@ DERIVED_DATA="$ROOT/build/DerivedData"
 OUT_DIR="$ROOT/build/Release"
 ZIP_FILE="$ROOT/build/Release.zip"
 SKIP_DEPS=0
-VSMC_REF="master"
+# 0.7.6 (FR-B2): Pinned dependencies, so a build is reproducible and a changed upstream
+# artifact is noticed. VirtualSMC 1.3.8 is tag commit b15991dd; the Lilu checksum is the
+# sha256 digest GitHub publishes for the Lilu-1.7.2-DEBUG.zip release asset.
+VSMC_REF="1.3.8"
+VSMC_PINNED_COMMIT="b15991dd87e36a102bf159ea56490e3126245590"
+LILU_TAG="1.7.2"
+LILU_SHA256="e95df95d82e8b151047abf359ecd9c853755c59293e19dfcc3907da8fbd8cf89"
 DO_CLEAN=0
 DO_ZIP=1
 VERBOSE=0
@@ -41,7 +47,7 @@ Options:
   --derived-data <dir>             DerivedData path (default: build/DerivedData)
   --out <dir>                      Archive directory (default: build/Release)
   --zip <file>                     Archive path (default: build/Release.zip)
-  --vsmc-ref <ref>                 VirtualSMC branch/tag/commit (default: master)
+  --vsmc-ref <ref>                 VirtualSMC branch/tag/commit (default: 1.3.8)
   --skip-deps                      Skip dependency preparation
   --clean                          Clear DerivedData and output directories before building
   --no-zip                         Produce the archive directory only, do not package
@@ -182,6 +188,12 @@ prepare_virtual_smc() {
     fi
     [ -f "$ROOT/VirtualSMC/VirtualSMCSDK/kern_vsmcapi.hpp" ] \
         || die "VirtualSMC clone finished but VirtualSMCSDK/kern_vsmcapi.hpp was not found, the ref may be incompatible"
+    if [ "$VSMC_REF" = "1.3.8" ]; then
+        local head
+        head="$(git -C "$ROOT/VirtualSMC" rev-parse HEAD)"
+        [ "$head" = "$VSMC_PINNED_COMMIT" ] \
+            || die "VirtualSMC tag $VSMC_REF resolved to $head, expected $VSMC_PINNED_COMMIT"
+    fi
 }
 
 prepare_lilu() {
@@ -192,16 +204,17 @@ prepare_lilu() {
         log "Lilu.kext is ready"
         return 0
     fi
-    local tag url tmp manifest
-    manifest="$(curl -Lfs https://api.github.com/repos/acidanthera/Lilu/releases/latest)" \
-        || die "Failed to fetch the latest Lilu release tag (GitHub API unreachable or rate limited?)"
-    tag="$(printf '%s' "$manifest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')"
-    [ -n "$tag" ] || die "Failed to parse the latest Lilu release tag"
+    local tag url tmp actual
+    # 0.7.6 (FR-B2): A pinned release with a checksum instead of "latest" from the API.
+    tag="$LILU_TAG"
 
     url="https://github.com/acidanthera/Lilu/releases/download/${tag}/Lilu-${tag}-DEBUG.zip"
     tmp="$(mktemp -d)" || die "Failed to create a temporary directory"
     log "Downloading Lilu $tag"
     curl -Lfs -o "$tmp/lilu.zip" "$url" || { rm -rf "$tmp"; die "Lilu download failed: $url"; }
+    actual="$(shasum -a 256 "$tmp/lilu.zip" | awk '{print $1}')"
+    [ "$actual" = "$LILU_SHA256" ] \
+        || { rm -rf "$tmp"; die "Lilu archive checksum mismatch: got $actual, expected $LILU_SHA256"; }
     unzip -q "$tmp/lilu.zip" -d "$tmp" || { rm -rf "$tmp"; die "Failed to extract the Lilu archive"; }
     [ -d "$tmp/Lilu.kext" ] || { rm -rf "$tmp"; die "Lilu.kext was not found in the archive"; }
 
@@ -233,18 +246,23 @@ else
 fi
 
 # --------------------------------------------------------------------- build --
+# 0.7.6 (FR-B1): One log for the whole run. Every scheme used to truncate it, so
+# build/build.log only ever held the last scheme's output.
+mkdir -p "$(dirname "$LOG_FILE")"
+: >"$LOG_FILE"
+
 build_scheme() {
     local scheme="$1"
     log "Building $scheme ($CONFIGURATION, ${ARCHS})"
-    mkdir -p "$(dirname "$LOG_FILE")"
+    printf '\n===== %s =====\n' "$scheme" >>"$LOG_FILE"
     if [ "$VERBOSE" -eq 1 ]; then
         xcodebuild -scheme "$scheme" -jobs 1 "${ARCH_ARGS[@]}" \
             -configuration "$CONFIGURATION" -derivedDataPath "$DERIVED_DATA" \
-            2>&1 | tee "$LOG_FILE"
+            2>&1 | tee -a "$LOG_FILE"
     else
         if ! xcodebuild -scheme "$scheme" -jobs 1 "${ARCH_ARGS[@]}" \
                 -configuration "$CONFIGURATION" -derivedDataPath "$DERIVED_DATA" \
-                >"$LOG_FILE" 2>&1; then
+                >>"$LOG_FILE" 2>&1; then
             printf '\033[1;31m[error]\033[0m %s failed to build, log tail:\n' "$scheme" >&2
             tail -n 60 "$LOG_FILE" >&2
             exit 1

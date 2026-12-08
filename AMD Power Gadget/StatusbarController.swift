@@ -121,18 +121,16 @@ class StatusbarController {
     }
     
     func update() {
-        let numberOfCores = ProcessorModel.shared.getNumOfCore()
         let outputStr: [Float] = ProcessorModel.shared.getMetric(forced: false)
 
+        // 0.7.6 (FR-A2): Short or empty metric data (or zero cores) crashed here.
+        let frequencies = ProcessorModel.shared.coreFrequencies(from: outputStr)
+        guard outputStr.count >= 2, !frequencies.isEmpty else { return }
         let power = outputStr[0]
         let temperature = outputStr[1]
-        var frequencies : [Float] = []
-        for i in 0...(numberOfCores-1) {
-            frequencies.append(outputStr[Int(i + 3)])
-        }
         
         let meanFre = Float(frequencies.reduce(0, +) / Float(frequencies.count))
-        let maxFre = Float(frequencies.max()!)
+        let maxFre = Float(frequencies.max() ?? 0)
         
         view?.meanFreq = meanFre
         view?.maxFreq = maxFre
@@ -170,6 +168,10 @@ class StatusbarController {
         SystemMonitorViewController.launch(forceFocus: true)
     }
     
+    @objc func asus(){
+        AsusControlViewController.launch(forceFocus: true)
+    }
+    
     @objc func exitApp(){
         exit(0)
     }
@@ -183,6 +185,11 @@ class StatusbarController {
         m.addItem(item)
         item = NSMenuItem(title: NSLocalizedString("SMC Fans", comment: "Status bar menu item opening the fan control window"), action: #selector(fans), keyEquivalent: ""); item.target = self
         m.addItem(item)
+        // Only on ASUS laptops running AsusSMC.
+        if AsusSMC.shared.isLoaded {
+            item = NSMenuItem(title: NSLocalizedString("ASUS Controls", comment: "Status bar menu item opening the ASUS charge limit and fan curve window"), action: #selector(asus), keyEquivalent: ""); item.target = self
+            m.addItem(item)
+        }
 
 
         m.addItem(NSMenuItem.separator())

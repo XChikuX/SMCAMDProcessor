@@ -2,7 +2,10 @@
 Lilu.kext
 VirtualSMC.kext
 VirtualSMC/
-SMCAMDProcessor.xcodeproj/
+# 0.7.6 (FR-B4): Ignore per-user Xcode state only. Ignoring the whole .xcodeproj hid new
+# shared project files (only already-tracked ones such as project.pbxproj were kept).
+xcuserdata/
+*.xcuserstate
 .DS_Store
 build
 cleanup.py

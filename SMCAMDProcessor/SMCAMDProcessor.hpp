@@ -68,7 +68,8 @@ class SMCAMDProcessor : public IOService {
     static constexpr SMC_KEY KeyTCxP(size_t i) { return SMC_MAKE_IDENTIFIER('T','C',KeyIndexes[i],'P'); }
     static constexpr SMC_KEY KeyTCxT(size_t i) { return SMC_MAKE_IDENTIFIER('T','C',KeyIndexes[i],'T'); }
     static constexpr SMC_KEY KeyTCxp(size_t i) { return SMC_MAKE_IDENTIFIER('T','C',KeyIndexes[i],'p'); }
-    static constexpr SMC_KEY KeyPCxc(size_t i) { return SMC_MAKE_IDENTIFIER('P','C',KeyIndexes[i],'p'); }
+    // 0.7.6 (FR-P3): Was 'P','C',x,'p' (a typo for the PC0c key family named here).
+    static constexpr SMC_KEY KeyPCxc(size_t i) { return SMC_MAKE_IDENTIFIER('P','C',KeyIndexes[i],'c'); }
     static constexpr SMC_KEY KeyPCxC(size_t i) { return SMC_MAKE_IDENTIFIER('P','C',KeyIndexes[i],'C'); }
     static constexpr SMC_KEY KeyTCxC(size_t i) { return SMC_MAKE_IDENTIFIER('T','C',KeyIndexes[i],'C'); }
     static constexpr SMC_KEY KeyTCxc(size_t i) { return SMC_MAKE_IDENTIFIER('T','C',KeyIndexes[i],'c'); }
@@ -93,7 +94,7 @@ public:
 private:
     
     bool setupKeysVsmc();
-    AMDRyzenCPUPowerManagement *fProvider;
+    AMDRyzenCPUPowerManagement *fProvider {nullptr};
     
 };
 

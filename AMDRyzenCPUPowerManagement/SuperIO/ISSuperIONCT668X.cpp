@@ -9,14 +9,11 @@
 
 ISSuperIONCT668X::ISSuperIONCT668X(int psel, uint16_t addr, uint16_t chipIntel){
     lpcPortSel = psel;
-    chipAddr = addr;
+    // 0.7.6 (FR-S2): EC port 1 (base + 4), not port 0.
+    chipAddr = addr + NCT668X_EC_PORT_OFFSET;
     
     activeFansOnSystem = NCT668X_MAX_NUMFAN;
-    
-    //backup default ctrl mode
-//    for (int i = 0; i < activeFansOnSystem; i++) {
-//        fanDefaultControlMode[i] = readByte(kFAN_CTRL_MODE_REGS[i]);
-//    }
+    for (int i = 0; i < NCT668X_MAX_NUMFAN; i++) fanControlMode[i] = 1;
 }
 
 ISSuperIONCT668X* ISSuperIONCT668X::getDevice(uint16_t *chipIntel){
@@ -70,6 +67,14 @@ ISSuperIONCT668X* ISSuperIONCT668X::getDevice(uint16_t *chipIntel){
     uint16_t devAddr = ISLPCPort::readWord(portSel, ISLPCPort::kBASE_ADDRESS_REGISTER) & (~7);
     
     IOLog("Chip address: 0x%X\n", devAddr);
+    // 0.7.6 (FR-S2): Linux nct6683_find() fails when the EC base port is unconfigured.
+    if(devAddr == 0){
+        IOLog("NCT668X EC base I/O port unconfigured\n");
+        outb(regport, CHIP_SIO_CLOSE);
+        outb(regport, 0x02);
+        outb(regport, 0x02);
+        return nullptr;
+    }
     
     //Now that the present of chip is confirmed, disable IO address space lock.
     uint8_t conf = 0;
@@ -77,9 +82,12 @@ ISSuperIONCT668X* ISSuperIONCT668X::getDevice(uint16_t *chipIntel){
         //in short these is all of what we currentlt supports.
         case CHIP_NCT6681:
         case CHIP_NCT6683:
+            // 0.7.6 (FR-S2): Set the logical-device enable bit only when it is clear, and keep
+            // the other bits (Linux nct6683.c: superio_outb(SIO_REG_ENABLE, val | 0x01)). The
+            // old code wrote 'conf & 0x01' when the bit was already set, clearing the rest.
             conf = ISLPCPort::readByte(portSel, 0x30);
-            if(conf & 0x01){
-                ISLPCPort::writeByte(portSel, 0x30, conf & 0x01);
+            if(!(conf & 0x01)){
+                ISLPCPort::writeByte(portSel, 0x30, conf | 0x01);
             }
             break;
             
@@ -148,25 +156,43 @@ void ISSuperIONCT668X::updateFanRPMS(){
 }
 
 void ISSuperIONCT668X::updateFanControl(){
-    for (int i = 0; i < 8; i++) {
-//        fanControlMode[i] = readByte(kFAN_CTRL_MODE_REGS(i));
-//        IOLog("fan ctrl %d: %d\n", i, (int)v);
-        
-        fanControlMode[i] = 1;//TODO: are there control modes in this chip?
+    // 0.7.6 (FR-S2): Report the real control mode from the manual-mode bitmask.
+    uint8_t manualMask = readByte(FAN_CTRL_MODE_REG);
+    for (int i = 0; i < NCT668X_MAX_NUMPWM; i++) {
+        fanControlMode[i] = (manualMask & (1u << i)) ? 0 : 1;
         fanThrottles[i] = readByte(FAN_PWM_REGS(i));
-//        IOLog("fan pwm %d: %d\n", i, (int)v);
     }
 }
 
+// 0.7.6 (FR-S2): Sequence from LibreHardwareMonitor Nct677X.cs (NCT6683D/6686D/6687D):
+// request, set the manual bit, write the command, done. Linux nct6683.c uses the same
+// request/command/done registers. Only the 8 PWM outputs are controllable.
 void ISSuperIONCT668X::overrideFanControl(int fan, uint8_t thr){
-    if(fan < 0 || fan >= activeFansOnSystem) return;
+    if(fan < 0 || fan >= NCT668X_MAX_NUMPWM) return;
+    uint8_t bit = (uint8_t)(1u << fan);
+    if(!fanRestoreRequired[fan]){
+        fanDefaultControlMode[fan] = readByte(FAN_CTRL_MODE_REG) & bit;
+        fanDefaultPwmCommand[fan] = readByte(FAN_PWMCMD_REGS(fan));
+        fanRestoreRequired[fan] = true;
+    }
     writeByte(FAN_CFG_CTRL_REG, FAN_CFG_REQ);
-    IOSleep(2);
+    IOSleep(50);
+    writeByte(FAN_CTRL_MODE_REG, readByte(FAN_CTRL_MODE_REG) | bit);
     writeByte(FAN_PWMCMD_REGS(fan), thr);
     writeByte(FAN_CFG_CTRL_REG, FAN_CFG_DONE);
+    IOSleep(50);
 }
 
 void ISSuperIONCT668X::setDefaultFanControl(int fan){
-    if(fan < 0 || fan >= activeFansOnSystem) return;
-    
+    if(fan < 0 || fan >= NCT668X_MAX_NUMPWM) return;
+    if(!fanRestoreRequired[fan]) return;
+    uint8_t bit = (uint8_t)(1u << fan);
+    writeByte(FAN_CFG_CTRL_REG, FAN_CFG_REQ);
+    IOSleep(50);
+    uint8_t mode = readByte(FAN_CTRL_MODE_REG);
+    writeByte(FAN_CTRL_MODE_REG, (uint8_t)((mode & ~bit) | fanDefaultControlMode[fan]));
+    writeByte(FAN_PWMCMD_REGS(fan), fanDefaultPwmCommand[fan]);
+    writeByte(FAN_CFG_CTRL_REG, FAN_CFG_DONE);
+    IOSleep(50);
+    fanRestoreRequired[fan] = false;
 }

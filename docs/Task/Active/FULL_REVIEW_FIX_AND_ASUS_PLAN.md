@@ -1,0 +1,210 @@
+# Full Review Fixes (FR) + AsusSMC Controls
+
+**Status**: 🟡 Implemented, awaiting Xcode build and on-hardware validation
+**Created**: 2026-12-08
+**Creator**: Claude Code
+**Version**: stays 0.7.6 (`AMDRYZEN_KEXT_VERSION`); every change is tagged `// 0.7.6 (FR-xx):`
+
+## 1. Goals and Background
+
+A full review of every component (kext, user client, Super I/O drivers, VirtualSMC plugin, app, launch helper, build script, CI, `.gitignore`) produced a list of findings. Each one was checked against an upstream or reference source before being fixed. The references were:
+
+- Linux kernel: `drivers/hwmon/nct6683.c`, `arch/x86/lib/cpu.c`, `drivers/hwmon/k10temp.c`
+- LibreHardwareMonitor: `Nct677X.cs`, `IT87XX.cs`, `LpcIO.cs`
+- coreboot `soc/amd/common/block/include/amdblocks/msr_zen.h`, for the P-state definition layout
+- The Acidanthera VirtualSMC plugin pattern (`SMCSuperIO`, `SMCProcessor`)
+- XNU `osfmk/i386/mp.h`, for the `i386_cpu_IPI` signature
+
+The same round added an "ASUS Controls" UI. It covers the battery charge limit and fan curves, driven through AsusSMC.kext 1.4.2-wmifix2 and 1.4.3-wmifix3. AsusSMC is not part of this repository.
+
+## 2. Boundaries
+
+- No kext was deployed or loaded. The target machine still runs upstream 0.7.2 (see CLAUDE.md).
+- No elevated AsusSMC write was performed during development. Only read-only probes and a refused non-root write were run on the live machine.
+- `xcodebuild` is not installed on the development machine. The checks that ran instead:
+  - Kext sources: `clang -fsyntax-only` against MacKernelSDK, Lilu and VirtualSMC headers.
+  - Swift sources: `swiftc -typecheck`.
+- External SMC values keep the Q1=b decision, with one exception: VC0C was removed (FR-P4).
+
+## 3. Findings and Fixes
+
+### Kext core (`AMDRyzenCPUPowerManagement.cpp/.hpp`, `pmAMDRyzen.c/.h`)
+
+| Tag | Fix | Reference |
+|---|---|---|
+| FR-K1 | DisplayModel = (ExtModel << 4) \| BaseModel. Rembrandt was reported as model 08h; it is now 44h. | Linux `__x86_model()` |
+| FR-K2 | The CPUID brand-string buffer is always NUL-terminated (13 words). | — |
+| FR-K3 | The tctl table field is renamed `family`, and its length is derived from the table. | k10temp |
+| FR-K4 | Named AMD PCI vendor constant. The root-complex device is retained and later released. SMN temperature path. | — |
+| FR-K5 | Allocation and `OSDynamicCast` failures are checked; members start as NULL. | — |
+| FR-K6 | `stop()` tears down both timers and the work loop. The Super I/O driver is deleted under its lock. | — |
+| FR-K7 | When the instruction counter wraps or resets, the baseline is rebuilt instead of the delta freezing. | — |
+| FR-K8 | Board strings get room for a terminating NUL. | — |
+| FR-K9 | The `kunc_alert` log prints the resolved symbol. | — |
+| FR-K10 | Bursts of user-client calls no longer pin the work loop at its 50 ms floor. | — |
+| FR-K11 | Before any P-state write, the table is checked against a firmware snapshot taken once (reserved bits, DfsId, VID range). `writePstate()` returns `kIOReturnBadArgument`, `kIOReturnNotReady` or `kIOReturnIOError`. | coreboot `msr_zen.h` |
+| FR-K12 | The header helpers are `static inline` (C99 `inline` emits no external definition). The `i386_cpu_IPI` cast matches XNU. | C99 6.7.4, XNU `mp.h` |
+| FR-K13 | The boot-time P1 rewrite (80% of P0, enabled) wrote only the CPU running `start()`, while the P-state definition MSRs exist per CPU. The table the app shows is read on CPU 0, so on the G14 the 2640 MHz step appeared disabled after every boot. P1 is now written on every CPU in one rendezvous; failures are counted and logged after it. The FID is computed in exact integers: upstream 0.7.2 divided first, giving 2560 MHz on a 6900HS. On the G14 the result is `0x8000000044aaca84`, the same value the user set by hand. | ZenStates-Linux `writemsr()` (writes all CPUs); this kext's `writePstate()` and wake restore |
+| FR-S5 | The LPC Super I/O probe runs once per boot. On a laptop it can reach the EC. | — |
+
+### User client (`AMDRyzenCPUPMUserClient.cpp`)
+
+| Tag | Fix |
+|---|---|
+| FR-U1 | NULL provider and NULL argument guards (`stop()` clears `fProvider`). |
+| FR-U2 | The privilege alert is shown once and then cleared, whichever button is pressed. |
+| FR-U3 | Every selector that changes hardware state now needs privilege: P-state (10), CPB (12), PPM/LPM, and the one-time fan probe (90). |
+| FR-U4 | A PStateCtl index above 7 is rejected instead of truncated. |
+| FR-U5 | The EFI board-string lookup retries a bounded number of times. |
+| FR-U6 | An unknown selector returns an error. |
+| FR-U7 | Super I/O selectors are serialized under one lock. |
+| FR-U8 | The dead `multiply_two_numbers()` was removed. |
+| FR-U9 | Fan index and PWM values are compared in 64 bits at the boundary (no truncation bypass). |
+
+### Super I/O drivers
+
+| Tag | Fix | Reference |
+|---|---|---|
+| FR-S1 | `ISSuperIOSMCFamily` is an abstract interface with a virtual destructor. | — |
+| FR-S2 | NCT6683/6686/6687 changes: <ul><li>use EC port 1 at base + 4;</li><li>8 PWM outputs;</li><li>read the mode bitmask at 0xA00;</li><li>REQ/DONE override sequence;</li><li>restore only the outputs that were overridden;</li><li>reject an unconfigured base.</li></ul> | Linux `nct6683.c`, LHM `Nct677X.cs` |
+| FR-S3 | NCT67xx changes: <ul><li>per-chip register tables (610X, 677xF, 6797);</li><li>control count separate from fan count;</li><li>abort on a failed address check;</li><li>read the PWM output register;</li><li>save and restore mode and command.</li></ul> | LHM `Nct677X.cs` |
+| FR-S4 | IT87 changes: <ul><li>PWM_CTRL bit 7 means auto mode;</li><li>duty comes from the EXT register;</li><li>IT8665E PWM register table;</li><li>main-control bits only for fans 0–2;</li><li>LHM save/override/restore;</li><li>address validation;</li><li>`it87Exit()`.</li></ul> | LHM `IT87XX.cs`, `LpcIO.cs` |
+
+### VirtualSMC plugin (`SMCAMDProcessor.cpp/.hpp`)
+
+| Tag | Fix |
+|---|---|
+| FR-P1 | The notification handler is registered after the keys are added and sorted, and is NULL-checked. |
+| FR-P2 | The core-key loop uses `<` and is capped at `MaxIndexCount`. |
+| FR-P3 | Fixed the PC0c key typo. |
+| FR-P4 | VC0C is no longer published: it carried watts as volts. |
+| FR-P5 | `free()` and `stop()` chain to IOService. A failed start cleans up. The notifier is removed. |
+
+### App and helper
+
+| Tag | Fix |
+|---|---|
+| FR-A1 | Safe decoding of version, board and string data. The IOKit service and iterator are released. |
+| FR-A2 | No crashes on short or empty driver replies. A failed call returns a zero-filled array. Core and fan counts are clamped. |
+| FR-A3 | The setters return `kern_return_t`, and the UI reports a refusal (`kIOReturnNotPrivileged`). |
+| FR-A4 | Telemetry removed. The system configuration and chip ID are no longer POSTed to `spinach.wtf`. |
+| FR-A5 | The P-state table is read once per second, not on every graph sample. |
+| FR-A6 | Polling timers are invalidated when their window closes. |
+| FR-A7 | P-state editor changes: <ul><li>keeps the raw MSR bits;</li><li>9-bit VID;</li><li>rejects values wider than a field;</li><li>validated import and export;</li><li>alerts for the driver's error codes.</li></ul> |
+| FR-H1 | The launch helper quits if the app is already running. |
+
+### Build, CI, repository
+
+| Tag | Fix |
+|---|---|
+| FR-B1 | One `build/build.log` per run, with a header per scheme (each scheme used to truncate it). |
+| FR-B2 | Pinned dependencies: Lilu 1.7.2 (SHA-256 verified) and VirtualSMC 1.3.8 (commit verified). |
+| FR-B3 | CI permissions: the build job is `contents: read`; a separate release job gets `contents: write`. Pushes build only on master and tags. |
+| FR-B4 | `.gitignore` covers only `xcuserdata/` and `*.xcuserstate`. A stray user's scheme plist was untracked. |
+
+## 4. AsusSMC Controls (FR-AS1–AS3)
+
+New files:
+- `AMD Power Gadget/ASUS/AsusSMC.swift`
+- `AMD Power Gadget/ASUS/AsusControlViewController.swift`
+- `AMD Power Gadget/main.swift`
+
+The key semantics follow the updated wmifix3 sources: `AsusSMC.hpp`, `KeyImplementations.hpp/.cpp`, `AsusSMC.cpp` (`setFanCurve`, `readFanCurve`, `addFanCurveKeys`) and `asusfan.c`.
+
+### Detection
+
+- AsusSMC counts as loaded when its IORegistry service exists. The version and patch come from `AsusSMC-Version` and `AsusSMC-Patch`.
+- Each feature is gated on its AppleSMC key being present:
+  - `ASCL` (ui8) enables the charge limit.
+  - Fan curves are detected per fan:
+    - CPU: `FC0R` and `FCST` (16 bytes each).
+    - GPU: `FG0R` and `FGST`.
+  - The kext registers a fan's curve keys only when its boot probe of that fan succeeded.
+
+### SMC access
+
+- The AppleSMC user client uses selector 2 with an 80-byte `SMCKeyData` buffer. The commands are read (5), write (6) and key info (9).
+- The field offsets were checked on the live machine.
+
+### Live readings
+
+- The window refreshes once per second while it is open, and the timer is invalidated when it closes.
+- It shows:
+  - `TC0C` (sp78), the CPU temperature, published by SMCAMDProcessor;
+  - `F0Ac` and `F1Ac` (fpe2), the CPU and GPU fan rpm.
+- `F1Ac` exists only if the second fan was spinning when the kext started.
+- None of these reads is a firmware call, so polling is cheap.
+
+### Charge limit
+
+- Valid values are 60, 80 or 100%.
+- Reading `ASCL` returns the last value set (0 means none).
+
+### Fan curves
+
+- A curve is 8 temperatures followed by 8 duty percentages.
+- `F?0R`, `F?1R` and `F?2R` read the firmware curves of **Balanced, Silent and Turbo**, in that order. This is the argument order the firmware call expects, not the thermal-policy numbering. The first version had these labeled Quiet/Balanced/Performance; that is now corrected.
+- `FCST` and `FGST` write a custom curve. A custom curve:
+  - carries no mode;
+  - stays active until the thermal policy changes (Fn+F5 or Armoury Crate), when the EC returns to that mode's firmware curve;
+  - is reported by reading the key back, which returns the last curve written (zeros if none).
+- The kext refuses, and the app now checks the same:
+  - an empty curve;
+  - a decrease in either row;
+  - a hottest point above 100 °C (the first version missed this rule);
+  - a hottest point below 60%, or a duty above 100%.
+
+### Privilege
+
+- AppleSMC rejects writes from processes that are not root (`kIOReturnNotPrivileged`).
+- When that happens, the app runs its own executable with `--apg-asussmc-write <KEY> <hex>` through `do shell script … with administrator privileges`.
+- `main.swift` handles that invocation before AppKit starts:
+  - it accepts only `ASCL`, `FCST` and `FGST`;
+  - it validates the value, writes it and reads it back;
+  - it exits 0 (ok), 1 (write failed) or 2 (bad arguments).
+
+### UI
+
+- "ASUS Controls…" appears in the app menu and the status bar menu, and the fan button opens it, but only when AsusSMC is loaded.
+- The window has three parts:
+  - the live readings line;
+  - the charge-limit section;
+  - the fan-curve section: CPU/GPU picker (only when both fans have curve keys), plot of the three firmware curves plus the edited one, 8×2 editor, "Load: Balanced / Silent / Turbo / Last Written", and "Apply Custom Curve".
+- Sections use an Auto Layout panel instead of `NSBox`. `NSBox` positions its content view with autoresizing, so a section collapsed to its title when its content was a single label.
+- When the fan-curve keys are absent:
+  - with a wmifix2 build, the section explains that 1.4.3 (wmifix3) is needed;
+  - with a wmifix3 build, it says the firmware probe failed.
+
+### Verified on the live machine
+
+The machine runs AsusSMC 1.4.2 wmifix2. All checks were non-root and read-only; none of the elevated-helper argument checks reaches a write.
+- AsusSMC detected; `ASCL` = 60.
+- No curve keys for either fan, as expected for wmifix2.
+- Live readings: `F0Ac` about 865 rpm and `TC0C` about 68–75 °C, decoded the same as asusfan. `F1Ac` is absent (one fan was registered at boot).
+- The validation messages cover each kext rule.
+- The elevated helper exits 2 for:
+  - an `FGST` curve at 110 °C;
+  - a read-only key;
+  - a short payload.
+- The window was rendered offscreen, light and dark. Two variants:
+  - the real state of this machine;
+  - a scratch copy of `AsusSMC.swift` faking both fans' curve keys, to check the editor layout.
+- The earlier checks still hold:
+  - a non-root write is refused and leaves the value unchanged;
+  - the AppleScript quoting survives a path containing quotes and apostrophes.
+
+## 5. Remaining Validation (user)
+
+1. Run `./Scripts/build.sh --clean` with Xcode installed (the pbxproj gained the ASUS group and `main.swift`; `@NSApplicationMain` was removed).
+2. Deploy to the G14 with an EFI backup. Then check:
+   - after boot, Power Tool lists 3300, 2640 and 1600 MHz without enabling P1 by hand, and still does after sleep (FR-K13);
+   - the P-state editor still applies edits;
+   - an out-of-range VID or DfsId is rejected with an alert;
+   - the privilege prompts appear for CPB, PPM, LPM and P-state changes.
+3. Set the charge limit to 80% from ASUS Controls (an admin prompt appears), then confirm `ASCL` reads back 80.
+4. After installing AsusSMC 1.4.3-wmifix3:
+   - confirm the Balanced, Silent and Turbo curves load for each fan that has keys, and match `asusfan`;
+   - apply an edited curve and confirm "Last Written" matches it;
+   - watch the live rpm react;
+   - press Fn+F5 and confirm the EC returns to the firmware curve.
+5. Desktop boards with NCT/ITE chips need a separate fan-control regression check. The G14 has no LPC Super I/O fan chip.

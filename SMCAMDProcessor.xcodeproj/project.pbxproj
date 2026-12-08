@@ -52,6 +52,9 @@
 		B5F46D7F240E593D009F2961 /* CPUPowerStepView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F46D7E240E593D009F2961 /* CPUPowerStepView.swift */; };
 		B5F46D81240E6F19009F2961 /* ProcessorModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F46D80240E6F19009F2961 /* ProcessorModel.swift */; };
 		B5F46D83240E76D9009F2961 /* PowerToolViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */; };
+		CAC2E3C1E7C150CC8938D9BF /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8E3F8DD4329B9F28FC7140D /* main.swift */; };
+		2440739AB8D0917B6C38810D /* AsusSMC.swift in Sources */ = {isa = PBXBuildFile; fileRef = C197A6A4E441BBB18C910B39 /* AsusSMC.swift */; };
+		E8F8BA58AC6C32B5EEE8C314 /* AsusControlViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -123,6 +126,9 @@
 		B5F46D7E240E593D009F2961 /* CPUPowerStepView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CPUPowerStepView.swift; sourceTree = "<group>"; };
 		B5F46D80240E6F19009F2961 /* ProcessorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessorModel.swift; sourceTree = "<group>"; };
 		B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerToolViewController.swift; sourceTree = "<group>"; };
+		C8E3F8DD4329B9F28FC7140D /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		C197A6A4E441BBB18C910B39 /* AsusSMC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusSMC.swift; sourceTree = "<group>"; };
+		CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusControlViewController.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -184,8 +190,10 @@
 			children = (
 				B5735D3924724AC9002BA4DE /* GraphView */,
 				B595D3E124166F6000B704F7 /* Resources */,
+				C8E3F8DD4329B9F28FC7140D /* main.swift */,
 				B5F46D80240E6F19009F2961 /* ProcessorModel.swift */,
 				B56162C62400EF770006A7D8 /* AppDelegate.swift */,
+				033278FE405C5AF97FB56453 /* ASUS */,
 				B56162C82400EF770006A7D8 /* ViewController.swift */,
 				B51BE99E26B2CBB4002BEE3C /* StatusbarController.swift */,
 				B5787764241105DE001AE704 /* Power Tool */,
@@ -347,6 +355,15 @@
 				B5D20186241B85E800BBD06A /* kernel_resolver.h */,
 			);
 			path = symresolver;
+			sourceTree = "<group>";
+		};
+		033278FE405C5AF97FB56453 /* ASUS */ = {
+			isa = PBXGroup;
+			children = (
+				C197A6A4E441BBB18C910B39 /* AsusSMC.swift */,
+				CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */,
+			);
+			path = ASUS;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -559,6 +576,9 @@
 				B568E7362414D174007CEEC1 /* CPUSpeedShiftView.swift in Sources */,
 				B56162C72400EF770006A7D8 /* AppDelegate.swift in Sources */,
 				B5F46D81240E6F19009F2961 /* ProcessorModel.swift in Sources */,
+				CAC2E3C1E7C150CC8938D9BF /* main.swift in Sources */,
+				2440739AB8D0917B6C38810D /* AsusSMC.swift in Sources */,
+				E8F8BA58AC6C32B5EEE8C314 /* AsusControlViewController.swift in Sources */,
 				B5DB81D12417CB5E00741A38 /* PStateEditorViewController.swift in Sources */,
 				B561633524010C050006A7D8 /* GraphView.swift in Sources */,
 				B59762382472A1FE0074E0B5 /* GraphViewGridLineLayer.swift in Sources */,

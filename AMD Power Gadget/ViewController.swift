@@ -103,12 +103,11 @@ class ViewController: NSViewController, NSWindowDelegate {
         let numberOfCores = ProcessorModel.shared.getNumOfCore()
         let outputStr: [Float] = ProcessorModel.shared.getMetric(forced: forced)
 
+        // 0.7.6 (FR-A2): Short or empty metric data (or zero cores) crashed here.
+        let frequencies = ProcessorModel.shared.coreFrequencies(from: outputStr)
+        guard outputStr.count >= 2, !frequencies.isEmpty else { return }
         let power = outputStr[0]
         let temperature = outputStr[1]
-        var frequencies : [Float] = []
-        for i in 0...(numberOfCores-1) {
-            frequencies.append(outputStr[Int(i + 3)])
-        }
         
         let relTime = Date.timeIntervalSinceReferenceDate - timeStart
         if power < 1000 {
@@ -118,13 +117,13 @@ class ViewController: NSViewController, NSWindowDelegate {
         temperatureGraphView.addData(forline: tempLine, x: relTime, y: Double(temperature))
         
         let meanFre = Double(frequencies.reduce(0, +) / Float(frequencies.count))
-        let maxFre = Double(frequencies.max()!)
+        let maxFre = Double(frequencies.max() ?? 0)
         frequencyGraphView.addData(forline: freqMaxLine, x: relTime, y: maxFre)
         frequencyGraphView.addData(forline: freqLine, x: relTime, y: meanFre)
         
         frequencyLabel.stringValue = String(format: NSLocalizedString("Average of %d Cores: %.2f GHz, Max: %.2f GHz",
                                                                       comment: "Average and maximum core frequency summary"),
-                                            numberOfCores, meanFre * 0.001, frequencies.max()! * 0.001)
+                                            numberOfCores, meanFre * 0.001, maxFre * 0.001)
 
 
         temperatureLabel.stringValue = String(format: NSLocalizedString("%.2f °C", comment: "Temperature reading"), temperature)
@@ -136,6 +135,9 @@ class ViewController: NSViewController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 0.7.6 (FR-A6): Stop sampling once the window is gone.
+        timer?.invalidate()
+        timer = nil
         ViewController.activeSelf = nil
         AppDelegate.updateDockIcon()
     }

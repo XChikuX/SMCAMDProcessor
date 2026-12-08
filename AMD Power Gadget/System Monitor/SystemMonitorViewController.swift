@@ -16,7 +16,7 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
     var driverLoaded = false
     var fanRpms : [UInt64] = []
     var fanThrottles : [UInt8] = []
-    var fanOverrided : [Bool] = []
+    var fanOverridden : [Bool] = []
     
     @IBOutlet weak var tableView: NSTableView!
     
@@ -41,24 +41,39 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
         super.viewDidLoad()
         
         //init smc
-        let initRes = ProcessorModel.shared.kernelGetUInt64(count: 2, selector: 90)
+        let (initRes, initResult) = ProcessorModel.shared.kernelGetUInt64WithResult(count: 2, selector: 90)
         if initRes[0] != 1{
             
             let alert = NSAlert()
-            alert.messageText = NSLocalizedString("Could not found driver for your SMC.", comment: "Alert title shown when the SMC chip is not supported")
-            alert.informativeText = NSLocalizedString("Your SMC chip is likely not supported yet.", comment: "Alert message shown when the SMC chip is not supported")
+            if initResult == kIOReturnNotPrivileged {
+                // 0.7.6 (FR-A3): The one-time chip probe needs approval.
+                alert.messageText = NSLocalizedString("Fan Controller Probe Was Not Allowed", comment: "Alert title shown when the Super I/O probe is refused")
+                alert.informativeText = NSLocalizedString("Looking for the fan controller chip needs administrator rights. Approve the driver's request, or run AMD Power Gadget as root, then open this window again.", comment: "Alert message shown when the Super I/O probe is refused")
+            } else {
+                alert.messageText = NSLocalizedString("Could not find a driver for your SMC chip.", comment: "Alert title shown when the SMC chip is not supported")
+                alert.informativeText = NSLocalizedString("Your SMC chip is likely not supported yet.", comment: "Alert message shown when the SMC chip is not supported")
+            }
             alert.alertStyle = .critical
             alert.addButton(withTitle: NSLocalizedString("Done", comment: "Button title to close the alert"))
-            alert.addButton(withTitle: NSLocalizedString("Report Issue", comment: "Button title to open the issue tracker"))
+            if AsusSMC.shared.isLoaded {
+                alert.informativeText += "\n\n" + NSLocalizedString("This ASUS laptop's fans are driven by its embedded controller. Use ASUS Controls for the fan curve and the battery charge limit.", comment: "Hint shown on ASUS laptops when no Super I/O chip is found")
+                alert.addButton(withTitle: NSLocalizedString("Open ASUS Controls", comment: "Button title to open the ASUS controls window"))
+            } else {
+                alert.addButton(withTitle: NSLocalizedString("Report Issue", comment: "Button title to open the issue tracker"))
+            }
             let res = alert.runModal()
             
             if res == .alertSecondButtonReturn {
-                NSWorkspace.shared.open(URL(string: "https://github.com/trulyspinach/SMCAMDProcessor/issues/66")!)
+                if AsusSMC.shared.isLoaded {
+                    DispatchQueue.main.async { AsusControlViewController.launch(forceFocus: true) }
+                } else {
+                    NSWorkspace.shared.open(URL(string: "https://github.com/trulyspinach/SMCAMDProcessor/issues/66")!)
+                }
             }
             
         } else {driverLoaded = true}
         
-        ProcessorModel.shared.fetchSMCChipSupport(chipIntel: Int(initRes[1]), working: initRes[0] == 1)
+        // 0.7.6 (FR-A4): The chip-ID upload to bot1.spinach.wtf was removed.
         
         chipIntelLabel.stringValue =
             String(format: NSLocalizedString("Chip ID: %X, Revision: %X, %@", comment: "SMC chip identifier, revision and driver connection status"),
@@ -66,15 +81,16 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
                     driverLoaded ? NSLocalizedString("Connected", comment: "SMC driver connection status: connected") : NSLocalizedString("Not yet supported", comment: "SMC driver connection status: not yet supported"))
         
         if driverLoaded {
-            numFans = Int(ProcessorModel.shared.kernelGetUInt64(count: 1, selector: 91)[0])
+            // 0.7.6 (FR-A2): 0...numFans-1 trapped when the driver reported no fans.
+            numFans = min(Int(ProcessorModel.shared.kernelGetUInt64(count: 1, selector: 91)[0]), 32)
             
-            for i in 0...numFans-1 {
+            for i in 0..<numFans {
                 fanNames.append(ProcessorModel.shared.kernelGetString(selector: 92, args: [UInt64(i)]))
             }
             
             fanRpms = [UInt64](repeating: 0, count: numFans)
             fanThrottles = [UInt8](repeating: 0, count: numFans)
-            fanOverrided = [Bool](repeating: false, count: numFans)
+            fanOverridden = [Bool](repeating: false, count: numFans)
             
             timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true, block: { (_) in
                 self.updateFanRPMs()
@@ -96,14 +112,27 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
     }
     
     func updateFanRPMs() {
+        guard numFans > 0 else { return }
         fanRpms = ProcessorModel.shared.kernelGetUInt64(count: numFans, selector: 93)
-        tableView.reloadData()
         
         let ctrls = ProcessorModel.shared.kernelGetUInt64(count: numFans, selector: 94)
-        for i in 0...numFans-1 {
-            fanThrottles[i] = UInt8(ctrls[i] >> 8)
-            fanOverrided[i] = (ctrls[i] & 0xff) == 0
+        for i in 0..<min(numFans, ctrls.count) {
+            fanThrottles[i] = UInt8(truncatingIfNeeded: ctrls[i] >> 8)
+            fanOverridden[i] = (ctrls[i] & 0xff) == 0
         }
+        tableView.reloadData()
+    }
+    
+    private func reportRefusal(_ result: kern_return_t) {
+        guard result != KERN_SUCCESS else { return }
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("The Change Was Not Applied", comment: "Alert title shown when the driver refuses a fan change")
+        alert.informativeText = result == kIOReturnNotPrivileged
+            ? NSLocalizedString("Changing fan control needs administrator rights. Approve the driver's request, or run AMD Power Gadget as root.", comment: "Alert message shown when a fan change is refused for lack of privilege")
+            : String(format: NSLocalizedString("The driver returned error 0x%08X.", comment: "Alert message with the driver's error code"), UInt32(bitPattern: result))
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: NSLocalizedString("Done", comment: "Button title to close the alert"))
+        alert.runModal()
     }
     
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
@@ -115,34 +144,37 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
     }
     
     @IBAction func autobutton(_ sender: Any) {
-        if ProcessorModel.shared.kernelSetUInt64(selector: 97, args: [0]) {
-            updateFanRPMs()
-        }
+        guard driverLoaded else { return }
+        let result = ProcessorModel.shared.kernelSetUInt64WithResult(selector: 97, args: [0])
+        updateFanRPMs()
+        reportRefusal(result)
     }
     
     @IBAction func takeOffButton(_ sender: Any) {
-        if ProcessorModel.shared.kernelSetUInt64(selector: 97, args: [1]) {
-            updateFanRPMs()
-        }
+        guard driverLoaded else { return }
+        let result = ProcessorModel.shared.kernelSetUInt64WithResult(selector: 97, args: [1])
+        updateFanRPMs()
+        reportRefusal(result)
     }
     
     
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
+        guard let column = tableColumn?.identifier.rawValue else { return nil }
         
-        if tableColumn!.identifier.rawValue == "fan" {
-            return fanNames[row]
+        if column == "fan" {
+            return fanNames.indices.contains(row) ? fanNames[row] : ""
         }
         
-        if tableColumn!.identifier.rawValue == "rpm" {
-            return fanRpms.count > row ? "\(fanRpms[row])" : "NULL"
+        if column == "rpm" {
+            return fanRpms.indices.contains(row) ? "\(fanRpms[row])" : "NULL"
         }
         
-        if tableColumn!.identifier.rawValue == "override" {
-            return fanOverrided[row]
+        if column == "override" {
+            return fanOverridden.indices.contains(row) ? fanOverridden[row] : false
         }
         
-        if tableColumn!.identifier.rawValue == "control" {
-            return fanThrottles[row]
+        if column == "control" {
+            return fanThrottles.indices.contains(row) ? fanThrottles[row] : 0
         }
         
         return 0
@@ -150,18 +182,21 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
     
     
     func tableView(_ tableView: NSTableView, setObjectValue object: Any?, for tableColumn: NSTableColumn?, row: Int) {
-        if tableColumn!.identifier.rawValue == "control" {
-            let thr = UInt8(round(Double(truncating: object as! NSNumber)))
-            if ProcessorModel.shared.kernelSetUInt64(selector: 95, args: [UInt64(row), UInt64(thr)]) {
-                updateFanRPMs()
-            }
+        guard let column = tableColumn?.identifier.rawValue, row >= 0, row < numFans,
+              let number = object as? NSNumber else { return }
+        
+        if column == "control" {
+            let thr = UInt8(max(0, min(255, round(number.doubleValue))))
+            let result = ProcessorModel.shared.kernelSetUInt64WithResult(selector: 95, args: [UInt64(row), UInt64(thr)])
+            updateFanRPMs()
+            reportRefusal(result)
         }
         
-        if tableColumn!.identifier.rawValue == "override" {
-            let v = object as! Bool
-            
-            if !v && ProcessorModel.shared.kernelSetUInt64(selector: 96, args: [UInt64(row)]) {
+        if column == "override" {
+            if !number.boolValue {
+                let result = ProcessorModel.shared.kernelSetUInt64WithResult(selector: 96, args: [UInt64(row)])
                 updateFanRPMs()
+                reportRefusal(result)
             }
         }
     }
@@ -169,6 +204,10 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
 
 extension SystemMonitorViewController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
+        // 0.7.6 (FR-A6): The polling timer kept running (and kept this controller alive)
+        // after the window closed.
+        timer?.invalidate()
+        timer = nil
         SystemMonitorViewController.activeSelf = nil
         AppDelegate.updateDockIcon()
     }

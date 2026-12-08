@@ -1,14 +1,20 @@
 name: CD
 
+# 0.7.6 (FR-B3): Pushes build only on master and tags; pull requests build through the
+# pull_request event, so a branch with an open PR no longer builds twice per push.
 on:
   push:
+    branches: [master]
+    tags: ['*']
   pull_request:
   workflow_dispatch:
   release:
     types: [published]
 
+# 0.7.6 (FR-B3): The build job (which downloads and compiles third-party code) gets a
+# read-only token; only the release-upload job can write.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -29,9 +35,22 @@ jobs:
           name: Artifacts
           path: build/Release.zip
 
-      - name: Attach Package to Release
-        if: github.event_name == 'release'
+  release:
+    name: Attach Package to Release
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Artifacts
+          path: build
+
+      - name: Upload
         env:
           TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh release upload "$TAG" build/Release.zip --clobber

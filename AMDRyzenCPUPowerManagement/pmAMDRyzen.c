@@ -107,6 +107,20 @@ pmDispatch_t pmRyzen_cpuFuncs = {
     .pmThreadGoingOffCore = 0,
 };
 
+// 0.7.6 (FR-K13): Arguments of the all-CPU P1 write in pmRyzen_init_PState().
+typedef struct {
+    uint64_t p1new;
+    volatile int failures;      // CPUs whose write failed (counted inside the rendezvous)
+} pmRyzen_p1_write_args_t;
+
+// 0.7.6 (FR-K13): Runs on every CPU with interrupts disabled -- no IOLog here; failures are
+// counted and reported by the caller after the rendezvous.
+static void pmRyzen_write_p1_on_cpu(void *arg){
+    pmRyzen_p1_write_args_t *args = (pmRyzen_p1_write_args_t *)arg;
+    if(!pmRyzen_wrmsr_safe(pmRyzen_io_service_handle, MSR_PSTATE_0 + 1, args->p1new))
+        __atomic_fetch_add(&args->failures, 1, __ATOMIC_RELAXED);
+}
+
 void pmRyzen_init_PState(){
     uint64_t p0 = pmRyzen_rdmsr_safe(pmRyzen_io_service_handle, MSR_PSTATE_0);
     
@@ -122,19 +136,19 @@ void pmRyzen_init_PState(){
     uint64_t p0dfs = (p0 >> 8) & 0x3f;
     if(p0dfs == 0 || p0fid == 0) return;
     
-    // 0.7.6 (Round 3 M3): Switched to floating-point division — the original integer division truncated
-    // the fractional part, so the derived P0 frequency (and thus the P1 FID) was wrong.
-    // The formula matches dumpPstate() on the cpp side:
-    // clock = Fid / DfsId * 200。
-    float p0spd = (float)p0fid / (float)p0dfs * 200.0F;
-    
     uint64_t p1 = pmRyzen_rdmsr_safe(pmRyzen_io_service_handle, MSR_PSTATE_0 + 1);
     uint64_t p1dfs = (p1 >> 8) & 0x3f;
     // 0.7.6 (Round 3 M3): A DfsId of 0 for P1 yields p1fid = 0, and after the write-back the P1 frequency is 0
     // (which is worse than not rewriting). Abandon the rewrite here as well.
     if(p1dfs == 0) return;
     
-    uint64_t p1fid = (uint64_t)((p0spd * 0.80F) / 200.0F * (float)p1dfs);
+    // P1 = 80 % of P0 (clock = Fid / DfsId * 200 MHz, as in dumpPstate()):
+    //   p1fid = 0.8 * p0fid * p1dfs / p0dfs = 4 * p0fid * p1dfs / (5 * p0dfs)
+    // 0.7.6 (FR-K13): Exact integer arithmetic. Upstream 0.7.2 divided Fid by DfsId in integers
+    // first (Ryzen 9 6900HS: 0x84 / 8 = 16, so P0 = 3200 instead of 3300 MHz and P1 = 2560
+    // instead of 2640 MHz); the float version (Round 3 M3) could still land a hair under a whole
+    // number and truncate one FID step low. Largest product: 255 * 63 * 4, no overflow.
+    uint64_t p1fid = (4 * p0fid * p1dfs) / (5 * p0dfs);
     // 0.7.6 (Round 3 M3): Range protection — FID is only 8 bits.
     if(p1fid > 0xffULL) p1fid = 0xffULL;
     // 0.7.6 (Round 4 M4): Guard rail for FID == 0 — writing it would make the P1 frequency become
@@ -154,25 +168,36 @@ void pmRyzen_init_PState(){
     // 0.7.6 (Round 4 M2): "Detectable" is **conditional** — write_msr() falls back to a bare wrmsr64
     // and always reports success when _wrmsr_carefully is missing; under such a configuration the
     // failure branch below never triggers. The write itself happens on both paths.
-    if(!pmRyzen_wrmsr_safe(pmRyzen_io_service_handle, MSR_PSTATE_0 + 1, p1new)){
-        IOLog("AMDCPUSupport::pmRyzen_init_PState WARN: failed to write MSR 0x%X, "
-              "P1 definition left unchanged\n", MSR_PSTATE_0 + 1);
-        return;
+    //
+    // 0.7.6 (FR-K13): Write it on every CPU. The P-state definition MSRs exist per CPU (writePstate()
+    // and the wake restore write all of them, as does ZenStates-Linux); this used to write only the
+    // CPU that happened to run start(). The other CPUs kept the firmware P1 -- disabled on the
+    // ASUS G14 2022 (6900HS) -- and the table the app shows is read on CPU 0, so the 2640 MHz step
+    // showed up as disabled after every boot unless start() ran on CPU 0. The work loop's first
+    // table read (initWorkLoop, after this) now sees the rewritten P1, and the wake restore keeps it.
+    pmRyzen_p1_write_args_t args = { p1new, 0 };
+    mp_rendezvous_no_intrs(&pmRyzen_write_p1_on_cpu, &args);
+    if(args.failures != 0){
+        IOLog("AMDCPUSupport::pmRyzen_init_PState WARN: failed to write MSR 0x%X on %d CPU(s), "
+              "P1 definition may differ between CPUs\n", MSR_PSTATE_0 + 1, args.failures);
     }
     
     // 0.7.6 (T8 / O26): The values before and after the rewrite are printed under -amdpdbg —
     // rewriting the firmware definition at boot is an "invisible" action, so if something goes
     // wrong the only recourse is to retrace it through the logs.
     if(pmRyzen_debug_enabled){
-        IOLog("AMDCPUSupport::pmRyzen_init_PState: P0 fid=%llu dfs=%llu (%.1f MHz); "
-              "P1 def 0x%llX -> 0x%llX (fid %llu -> %llu)\n",
-              p0fid, p0dfs, (double)p0spd,
+        IOLog("AMDCPUSupport::pmRyzen_init_PState: P0 fid=%llu dfs=%llu (%llu MHz); "
+              "P1 def 0x%llX -> 0x%llX (fid %llu -> %llu, %llu MHz), written on all CPUs\n",
+              (unsigned long long)p0fid, (unsigned long long)p0dfs,
+              (unsigned long long)(p0fid * 200 / p0dfs),
               (unsigned long long)p1, (unsigned long long)p1new,
-              (unsigned long long)(p1 & 0xffULL), (unsigned long long)p1fid);
+              (unsigned long long)(p1 & 0xffULL), (unsigned long long)p1fid,
+              (unsigned long long)(p1fid * 200 / p1dfs));
     }
 }
 
-inline void set_PState(pmProcessor_t *cpu, uint8_t state){
+// 0.7.6 (FR-K12): static inline, see the note on the helpers in pmAMDRyzen.h.
+static inline void set_PState(pmProcessor_t *cpu, uint8_t state){
     if(pmRyzen_pstatelimit == 0) return;
     state = min(pmRyzen_pstatelimit, state);
     if(cpu->PState == state) return;
@@ -246,7 +271,8 @@ boolean_t pmRyzen_init(void *handle){
     pmRyzen_pmUnRegister = (void(*)(pmDispatch_t*))pmRyzen_symtable._pmUnRegister;
     pmRyzen_cpu_NMI = (void(*)(int))pmRyzen_symtable._cpu_NMI_interrupt;
     pmRyzen_NMI_enabled = (void(*)(boolean_t))pmRyzen_symtable._NMIPI_enable;
-    pmRyzen_cpu_IPI = (void(*)(boolean_t))pmRyzen_symtable._i386_cpu_IPI;
+    // 0.7.6 (FR-K12): XNU declares 'void i386_cpu_IPI(int cpu)'; cast to the matching type.
+    pmRyzen_cpu_IPI = (void(*)(int))pmRyzen_symtable._i386_cpu_IPI;
     if(pmRyzen_symtable._tscFreq){
         pmRyzen_tsc_freq = *((uint64_t*)pmRyzen_symtable._tscFreq);
     }

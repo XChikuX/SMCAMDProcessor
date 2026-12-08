@@ -2,6 +2,13 @@
 
 ## Active Tasks
 
+- 🟡 [Full Review Fixes (FR) + AsusSMC Controls](Active/FULL_REVIEW_FIX_AND_ASUS_PLAN.md) — Implemented, awaiting build/hardware validation (2026-12-08)
+  - Every finding was checked against Linux hwmon, LibreHardwareMonitor, coreboot or XNU before it was fixed:
+    - Kext: K1–K13, S5. User client: U1–U9. Super I/O: S1–S4. SMC plugin: P1–P5. App and helper: A1–A7, H1. Build and CI: B1–B4.
+    - Telemetry removed; VC0C no longer published; Lilu and VirtualSMC pinned.
+  - New "ASUS Controls" window: live fan rpm, charge limit 60/80/100, and custom CPU/GPU fan curves (firmware Balanced, Silent and Turbo shown for reference).
+    - It appears only when AsusSMC.kext is loaded. Curves need 1.4.3-wmifix3. Writes ask for an admin password.
+  - **TODO**: Xcode build (only clang syntax checks and a swiftc typecheck have run), on-hardware validation (steps in the plan's §5)
 - 🟡 [AMDRyzenCPUPM Wake P-state Restore Fix](Active/AMDRyzenCPUPM_WAKE_PSTATE_RESTORE_FIX_PLAN.md) — In progress (2026-11-17)
   - Sink wake restore into work loop, write and read-back verification, bounded retries, retain last-known-good table, plus App non-contiguous level display and real index mapping
 - 🟡 [AMDRyzenCPUPM 076_PM_PATH_OPTIMIZATION — kext 0.7.6 PM path optimization plan](Active/AMDRyzenCPUPM_076_PM_PATH_OPTIMIZATION_PLAN.md) — In progress (2026-10-29)

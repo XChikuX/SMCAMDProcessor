@@ -23,19 +23,13 @@ class ProcessorModel {
     private var loadIndex : [Float] = []
     private var PStateDefClock : [Float] = []
     
-    private var cpuListedAsSupported : Bool = false
-    
     var systemConfig : [String : String] = [:]
     
     var AMDRyzenCPUPowerManagementVersion : String = ""
     var cpuidBasic : [UInt64] = []
     var boardValid = false
     var boardName : String = NSLocalizedString("Unknown", comment: "Placeholder shown when the motherboard name is not available")
-    var boardVender : String = NSLocalizedString("Unknown", comment: "Placeholder shown when the motherboard vendor is not available")
-    
-    var fetchRetry : Int = 10
-    var fetchRetry2 : Int = 10
-    var retryTimer : Timer?
+    var boardVendor : String = NSLocalizedString("Unknown", comment: "Placeholder shown when the motherboard vendor is not available")
 
     /// Whether the shared instance finished initializing.
     /// The termination handler uses this to avoid touching the lazily initialized
@@ -97,10 +91,13 @@ class ProcessorModel {
         let maxStrLength = 16
         var outputStr: [CChar] = [CChar](repeating: 0, count: maxStrLength)
         var outputStrCount: Int = maxStrLength
-        let _ = IOConnectCallMethod(connect, 8, nil, 0, nil, 0,
-                                      &scalerOut, &outputCount,
-                                      &outputStr, &outputStrCount)
-        AMDRyzenCPUPowerManagementVersion = String(cString: Array(outputStr[0...outputStrCount-1]))
+        let versionRes = IOConnectCallMethod(connect, 8, nil, 0, nil, 0,
+                                             &scalerOut, &outputCount,
+                                             &outputStr, &outputStrCount)
+        // 0.7.6 (FR-A1): An empty or unterminated reply used to crash here
+        // (0...-1 range, or String(cString:) reading past the buffer).
+        AMDRyzenCPUPowerManagementVersion = versionRes == KERN_SUCCESS
+            ? Self.decodeCString(outputStr, count: outputStrCount) : String()
         
         // The app talks to the kext through its user client API, which only changes when
         // the kext makes a breaking change. Comparing versions numerically means bumping
@@ -137,7 +134,8 @@ class ProcessorModel {
             NSApplication.shared.terminate(self)
         }
         
-//        fetchSupportedProcessor()
+        // 0.7.6 (FR-A4): The support-check upload (system configuration POSTed to
+        // bot1.spinach.wtf without asking) was removed together with the SMC chip report.
         Self.initialized = true
     }
     
@@ -149,9 +147,25 @@ class ProcessorModel {
         }
         
         let status = IOServiceOpen(serviceObject, mach_task_self_, 0, &connect)
-        print(status)
+        // 0.7.6 (FR-A1): The matching service reference was never released.
+        IOObjectRelease(serviceObject)
         
         return status == KERN_SUCCESS
+    }
+    
+    /// Decode a C string from a fixed buffer without reading past `count` bytes,
+    /// whether or not the driver NUL-terminated it.
+    static func decodeCString(_ buffer : [CChar], count : Int) -> String {
+        let limit = max(0, min(count, buffer.count))
+        let bytes = buffer[0..<limit].prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+    
+    /// Per-core frequencies from a metric array laid out as [power, temperature, P-state, f0, f1, ...].
+    func coreFrequencies(from metric : [Float]) -> [Float] {
+        guard metric.count > 3 else { return [] }
+        let end = min(metric.count, 3 + numberOfCores)
+        return end > 3 ? Array(metric[3..<end]) : []
     }
     
     func closeDriver() {
@@ -201,9 +215,11 @@ class ProcessorModel {
                                       &scalerOut, &outputCount,
                                       &outputStr, &outputStrCount)
         
+        // 0.7.6 (FR-A2): Return a zero-filled array of the requested size on failure.
+        // Callers index the result directly, so an empty array crashed the app
+        // whenever a call failed (driver busy, privilege denied, no device).
         if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
-            return []
+            return [Float](repeating: 0, count: count)
         }
         
         return outputStr
@@ -221,11 +237,26 @@ class ProcessorModel {
                                       &outputStr, &outputStrCount)
         
         if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
-            return []
+            return [UInt64](repeating: 0, count: count)
         }
         
         return outputStr
+    }
+    
+    /// Like kernelGetUInt64, but also reports the call result (for selectors that can be
+    /// refused, such as the Super I/O probe).
+    func kernelGetUInt64WithResult(count : Int, selector : UInt32) -> ([UInt64], kern_return_t) {
+        var scalerOut: UInt64 = 0
+        var outputCount: UInt32 = 1
+        var outputStr: [UInt64] = [UInt64](repeating: 0, count: count)
+        var outputStrCount: Int = 8 * count
+        let res = IOConnectCallMethod(connect, selector, nil, 0, nil, 0,
+                                      &scalerOut, &outputCount,
+                                      &outputStr, &outputStrCount)
+        if res != KERN_SUCCESS {
+            return ([UInt64](repeating: 0, count: count), res)
+        }
+        return (outputStr, res)
     }
     
     func kernelGetString(selector : UInt32, args : [UInt64]) -> String {
@@ -239,27 +270,29 @@ class ProcessorModel {
                                       &outputStr, &outbuffersize)
         
         if res == MIG_ARRAY_TOO_LARGE{
-            outputStr = [CChar](repeating: 0, count: outbuffersize)
+            outputStr = [CChar](repeating: 0, count: max(outbuffersize, 1))
+            outbuffersize = outputStr.count
             res = IOConnectCallMethod(connect, selector, &argcpy, UInt32(args.count), nil, 0,
                                       nil, nil,
                                       &outputStr, &outbuffersize)
         }
-        else if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
-            return ""
+        // 0.7.6 (FR-A1): Check the retry's result too, and decode within the buffer.
+        if res != KERN_SUCCESS {
+            return String()
         }
         
-        
-        return String(String(cString: Array(outputStr[0...outbuffersize-1])).prefix(outbuffersize))
+        return Self.decodeCString(outputStr, count: outbuffersize)
     }
     
     func kernelSetUInt64(selector : UInt32, args : [UInt64]) -> Bool {
+        return kernelSetUInt64WithResult(selector: selector, args: args) == KERN_SUCCESS
+    }
+    
+    func kernelSetUInt64WithResult(selector : UInt32, args : [UInt64]) -> kern_return_t {
         var argcpy = args
-        let res = IOConnectCallMethod(connect, selector, &argcpy, UInt32(args.count), nil, 0,
-                                      nil, nil,
-                                      nil, nil)
-        
-        return res == KERN_SUCCESS
+        return IOConnectCallMethod(connect, selector, &argcpy, UInt32(args.count), nil, 0,
+                                   nil, nil,
+                                   nil, nil)
     }
     
     private func loadMetric(){
@@ -274,12 +307,12 @@ class ProcessorModel {
                                       &outputStr, &outputStrCount)
         
         if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
             return
         }
         
-        numberOfCores = Int(scalerOut)
-        cachedMetric = Array(outputStr[0...numberOfCores + 2])
+        // 0.7.6 (FR-A2): Clamp the core count the driver reports to the buffer size.
+        numberOfCores = max(0, min(Int(scalerOut), maxStrLength - 3))
+        cachedMetric = Array(outputStr[0..<(numberOfCores + 3)])
         PStateCur = Int(outputStr[2])
         
         
@@ -287,8 +320,8 @@ class ProcessorModel {
     }
     
     private func loadLoadIndex(){
-        let o = kernelGetFloats(count: numberOfCores, selector: 6)
-        loadIndex = Array(o[0...numberOfCores - 1])
+        guard numberOfCores > 0 else { loadIndex = []; return }
+        loadIndex = kernelGetFloats(count: numberOfCores, selector: 6)
     }
     
     private func loadPStateDef(){
@@ -308,16 +341,18 @@ class ProcessorModel {
         let maxStrLength = 128
         var outputStr: [CChar] = [CChar](repeating: 0, count: maxStrLength)
         var outputStrCount: Int = maxStrLength
-        let _ = IOConnectCallMethod(connect, 16, nil, 0, nil, 0,
+        let res = IOConnectCallMethod(connect, 16, nil, 0, nil, 0,
                                       &scalerOut, &outputCount,
                                       &outputStr, &outputStrCount)
         
-        if scalerOut[0] == 1 {
+        // 0.7.6 (FR-A1): Each 64-byte field can be unterminated (a 64-character string),
+        // which String(cString:) read past.
+        if res == KERN_SUCCESS && scalerOut[0] == 1 && outputStrCount >= 128 {
             boardValid = true
-            boardVender = String(cString: Array(outputStr[0...64-1]))
+            boardVendor = Self.decodeCString(Array(outputStr[0..<64]), count: 64)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: .controlCharacters)
-            boardName = String(cString: Array(outputStr[64...128-1]))
+            boardName = Self.decodeCString(Array(outputStr[64..<128]), count: 64)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: .controlCharacters)
         }
@@ -338,16 +373,12 @@ class ProcessorModel {
         return Int(o[0])
     }
     
-    func setPState(state : Int) {
-        var input: [UInt64] = [UInt64(state)]
-        let res = IOConnectCallMethod(connect, 10, &input, 1, nil, 0,
-                                      nil, nil,
-                                      nil, nil)
-        
-        if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
-            return
-        }
+    // 0.7.6 (FR-A3): The setters report the driver's answer. Changing CPB, PPM, LPM or the
+    // P-state now needs administrator rights or the user's approval in the driver's dialog,
+    // so a refusal has to reach the UI instead of being dropped.
+    @discardableResult
+    func setPState(state : Int) -> kern_return_t {
+        return kernelSetUInt64WithResult(selector: 10, args: [UInt64(state)])
     }
     
     func getPState() -> Int {
@@ -358,7 +389,7 @@ class ProcessorModel {
         return PStateDef
     }
     
-    func getVaildPStateIndexes() -> [Int] {
+    func getValidPStateIndexes() -> [Int] {
         return PStateDef.enumerated().compactMap { index, definition in
             let enabled = (definition & 0x8000000000000000) != 0
             let valid = (definition & 0xff) != 0 && ((definition >> 8) & 0x3f) != 0
@@ -366,8 +397,8 @@ class ProcessorModel {
         }
     }
 
-    func getVaildPStateClocks() -> [Float] {
-        return getVaildPStateIndexes().compactMap { index in
+    func getValidPStateClocks() -> [Float] {
+        return getValidPStateIndexes().compactMap { index in
             index < PStateDefClock.count ? PStateDefClock[index] : nil
         }
     }
@@ -393,16 +424,9 @@ class ProcessorModel {
         return o.map{ $0 == 0 ? false : true }
     }
     
-    func setCPB(enabled : Bool){
-        var input: [UInt64] = [UInt64(enabled ? 1 : 0)]
-        let res = IOConnectCallMethod(connect, 12, &input, 1, nil, 0,
-                                      nil, nil,
-                                      nil, nil)
-        
-        if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
-            return
-        }
+    @discardableResult
+    func setCPB(enabled : Bool) -> kern_return_t {
+        return kernelSetUInt64WithResult(selector: 12, args: [UInt64(enabled ? 1 : 0)])
     }
     
     func getPPM() -> Bool {
@@ -410,16 +434,9 @@ class ProcessorModel {
         return o[0] == 0 ? false : true
     }
     
-    func setPPM(enabled : Bool){
-        var input: [UInt64] = [UInt64(enabled ? 1 : 0)]
-        let res = IOConnectCallMethod(connect, 14, &input, 1, nil, 0,
-                                      nil, nil,
-                                      nil, nil)
-        
-        if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
-            return
-        }
+    @discardableResult
+    func setPPM(enabled : Bool) -> kern_return_t {
+        return kernelSetUInt64WithResult(selector: 14, args: [UInt64(enabled ? 1 : 0)])
     }
     
     func getLPM() -> Bool {
@@ -427,16 +444,9 @@ class ProcessorModel {
         return o[0] == 0 ? false : true
     }
     
-    func setLPM(enabled : Bool){
-        var input: [UInt64] = [UInt64(enabled ? 1 : 0)]
-        let res = IOConnectCallMethod(connect, 19, &input, 1, nil, 0,
-                                      nil, nil,
-                                      nil, nil)
-        
-        if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
-            return
-        }
+    @discardableResult
+    func setLPM(enabled : Bool) -> kern_return_t {
+        return kernelSetUInt64WithResult(selector: 19, args: [UInt64(enabled ? 1 : 0)])
     }
     
     func getInstructionDelta() -> [UInt64]{
@@ -456,7 +466,6 @@ class ProcessorModel {
         
         
         if res != KERN_SUCCESS {
-            print(String(cString: mach_error_string(res)))
             return Int(res)
         }
         
@@ -489,23 +498,30 @@ class ProcessorModel {
         
         
         let paths = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true)
-        if let dictionary = try? FileManager.default.attributesOfFileSystem(forPath: paths.last!) {
+        if let path = paths.last,
+           let dictionary = try? FileManager.default.attributesOfFileSystem(forPath: path) {
             if let size = dictionary[FileAttributeKey.systemSize] as? NSNumber {
                 systemConfig["rs"] = "\(Int(Int(truncating: size) / 1024 / 1024))"
             }
         }
         
         if boardValid {
-            systemConfig["mb"] = "\(boardName) \(boardVender)"
+            systemConfig["mb"] = "\(boardName) \(boardVendor)"
         }
+        
+        systemConfig["gpu"] = NSLocalizedString("Unknown", comment: "Placeholder shown when the GPU model is not available")
         
         var iter : io_iterator_t = 0
         let err = IOServiceGetMatchingServices(kIOMasterPortDefault,
                                                IOServiceMatching("IOPCIDevice"), &iter)
         if err != kIOReturnSuccess {return}
+        // 0.7.6 (FR-A1): Release the iterator and every entry (all leaked before), and do
+        // not force-unwrap a model string that is not ASCII.
+        defer { IOObjectRelease(iter) }
         while true {
             let reg = IOIteratorNext(iter)
             if reg == 0 { break}
+            defer { IOObjectRelease(reg) }
             var serviceDictionary : Unmanaged<CFMutableDictionary>?
             let e = IORegistryEntryCreateCFProperties(reg, &serviceDictionary, kCFAllocatorDefault, .zero)
             
@@ -514,89 +530,14 @@ class ProcessorModel {
                 if let type = dic.object(forKey: "IOName") as? String {
                     if type != "display" {continue}
                     
-                    if let model = dic.object(forKey: "model") as? Data {
-                        systemConfig["gpu"] = String(data: model, encoding: .ascii)!
+                    if let model = dic.object(forKey: "model") as? Data,
+                       let name = String(data: model, encoding: .ascii) {
+                        systemConfig["gpu"] = name
                             .trimmingCharacters(in: .controlCharacters)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else {
-                        systemConfig["gpu"] = NSLocalizedString("Unknown", comment: "Placeholder shown when the GPU model is not available")
                     }
                 }
             }
         }
-    }
-    
-    func fetchSupportedProcessor() {
-        let url = URL(string: "https://bot1.spinach.wtf/chksupport")
-
-        guard let requestUrl = url else { fatalError() }
-
-        var request = URLRequest(url: requestUrl)
-        request.httpMethod = "POST"
-        
-        
-        let postString = systemConfig.reduce(into: "") { (r, arg1) in
-            let (key, value) = arg1
-            r += "&\(key)=\(value)"
-        }
-
-        request.httpBody = postString.data(using: String.Encoding.utf8)
-        let task = URLSession.shared.dataTask(with: request) { (data, _, error) in
-            if error != nil {
-                if self.fetchRetry > 0 {
-                    self.fetchRetry -= 1
-
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: {
-                        self.fetchSupportedProcessor()
-                    })
-                }
-                return
-            }
-         
-            
-            if let data = data, let dataString = String(data: data, encoding: .utf8) {
-                self.cpuListedAsSupported = dataString == "true"
-            }
-        }
-        task.resume()
-        
-    }
-    
-    func fetchSMCChipSupport(chipIntel : Int, working : Bool) {
-        let url = URL(string: "https://bot1.spinach.wtf/chksmcchipsupport")
-
-        guard let requestUrl = url else { fatalError() }
-
-        var request = URLRequest(url: requestUrl)
-        request.httpMethod = "POST"
-        
-        var smcConfig = systemConfig
-        smcConfig["smc"] = String(format: "%X", chipIntel)
-        smcConfig["smcloaded"] = working ? "Yes" : "No"
-        
-        let postString = smcConfig.reduce(into: "") { (r, arg1) in
-            let (key, value) = arg1
-            r += "&\(key)=\(value)"
-        }
-
-        request.httpBody = postString.data(using: String.Encoding.utf8)
-        let task = URLSession.shared.dataTask(with: request) { (_, _, error) in
-            if error != nil {
-                if self.fetchRetry2 > 0 {
-                    self.fetchRetry2 -= 1
-
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: {
-                        self.fetchSMCChipSupport(chipIntel: chipIntel, working: working)
-                    })
-                }
-                return
-            }
-         
-            
-//            if let data = data, let dataString = String(data: data, encoding: .utf8) {
-//
-//            }
-        }
-        task.resume()
     }
 }

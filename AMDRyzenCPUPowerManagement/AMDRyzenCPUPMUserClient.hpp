@@ -53,7 +53,11 @@ protected:
     // KPI for supporting access from both 32-bit and 64-bit user processes beginning with Mac OS X 10.5.
     virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments* arguments,
                                     IOExternalMethodDispatch* dispatch, OSObject* target, void* reference) override;
-    
+
+    // 0.7.6 (FR-U7): The selector switch, split out of externalMethod() so the
+    // Super I/O lock can wrap it in a single place.
+    IOReturn dispatchSelector(uint32_t selector, IOExternalMethodArguments* arguments);
+
     
     char taskProcessBinaryName[32]{};
 };

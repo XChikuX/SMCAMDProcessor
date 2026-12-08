@@ -8,10 +8,10 @@ OSDefineMetaClassAndStructors(SMCAMDProcessor, IOService);
 
 bool SMCAMDProcessor::setupKeysVsmc(){
     
-    vsmcNotifier = VirtualSMCAPI::registerHandler(vsmcNotificationHandler, this);
-    
-    
-    
+    // 0.7.6 (FR-P1): The notification handler is registered after the key list is complete
+    // (see the end of this function). Registering first, as before, let an already-running
+    // VirtualSMC call the handler synchronously and receive the plugin with a partial,
+    // unsorted key list (VirtualSMC's own plugins, e.g. SMCProcessor, register last).
     bool suc = true;
 
     // [PCPR] type [sp9s] 73703936 len [ 2]: CPU package total power (SMC) (PCPR)
@@ -33,7 +33,9 @@ bool SMCAMDProcessor::setupKeysVsmc(){
     // This is a modern key present in e.g. MacPro6,1.
     // Only one key, regardless of CPU count.
     suc &= VirtualSMCAPI::addKey(KeyPCTR, vsmcPlugin.data, VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp96, new EnergyPackage(fProvider, 0)));
-    VirtualSMCAPI::addKey(KeyVCxC(0), vsmcPlugin.data, VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp3c, new EnergyPackage(fProvider, 0)));
+    // 0.7.6 (FR-P4): VC0C (CPU core voltage) is no longer published: it carried the package
+    // power in watts, so monitoring apps showed watts as volts. No core-voltage source exists
+    // in this driver.
 
     //CPU temperature
 
@@ -179,7 +181,11 @@ bool SMCAMDProcessor::setupKeysVsmc(){
     // CPU Raw Package power, raw ADC input value.
     // This is a legacy key present in e.g. MacBookAir3,1.
 
-    for(int core = 0; core <= fProvider->totalNumberOfPhysicalCores; core++){
+    // 0.7.6 (FR-P2): '<' (there are totalNumberOfPhysicalCores cores, 0-based), and at most
+    // MaxIndexCount keys: KeyIndexes has 36 characters, so core 36+ read past the string.
+    uint32_t coreKeyCount = fProvider->totalNumberOfPhysicalCores;
+    if(coreKeyCount > MaxIndexCount) coreKeyCount = MaxIndexCount;
+    for(uint32_t core = 0; core < coreKeyCount; core++){
         VirtualSMCAPI::addKey(KeyTCxC(core), vsmcPlugin.data, VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp78, new TempCore(fProvider, core)));
         VirtualSMCAPI::addKey(KeyTCxc(core), vsmcPlugin.data, VirtualSMCAPI::valueWithSp(0, SmcKeyTypeSp78, new TempCore(fProvider, core)));
     }
@@ -197,6 +203,12 @@ bool SMCAMDProcessor::setupKeysVsmc(){
         IOLog("AMDCPUSupport::setupKeysVsmc: VirtualSMCAPI::addKey succeed!. \n");
     }
     qsort(const_cast<VirtualSMCKeyValue *>(vsmcPlugin.data.data()), vsmcPlugin.data.size(), sizeof(VirtualSMCKeyValue), VirtualSMCKeyValue::compare);
+
+    vsmcNotifier = VirtualSMCAPI::registerHandler(vsmcNotificationHandler, this);
+    if(!vsmcNotifier){
+        IOLog("AMDCPUSupport::setupKeysVsmc: VirtualSMCAPI::registerHandler failed\n");
+        return false;
+    }
 
     return suc;
 }
@@ -224,8 +236,11 @@ bool SMCAMDProcessor::init(OSDictionary *dictionary){
     return IOService::init(dictionary);
 }
 
+// 0.7.6 (FR-P5): free() and stop() now chain to IOService (free() leaked the object's
+// IOService state; stop() skipped IOService::stop), and a failed start() undoes
+// IOService::start().
 void SMCAMDProcessor::free(void){
-    
+    IOService::free();
 }
 
 bool SMCAMDProcessor::start(IOService *provider){
@@ -234,18 +249,28 @@ bool SMCAMDProcessor::start(IOService *provider){
         return false;
     
     fProvider = OSDynamicCast(AMDRyzenCPUPowerManagement, provider);
-    if(!fProvider)
+    if(!fProvider || fProvider->totalNumberOfPhysicalCores == 0){
+        IOService::stop(provider);
         return false;
+    }
     
     
     IOLog("SMCAMDProcessor: inited, registering VirtualSMC keys...\n");
     
-    setupKeysVsmc();
+    if(!setupKeysVsmc()){
+        IOLog("SMCAMDProcessor: VirtualSMC key setup incomplete\n");
+    }
     
     return true;
 }
 
 void SMCAMDProcessor::stop(IOService *provider){
-    
+    // A plugin already submitted to VirtualSMC cannot be withdrawn (its key values point at
+    // this object), so this kext must not be unloaded; only the pending notifier is removed.
+    if(vsmcNotifier){
+        vsmcNotifier->remove();
+        vsmcNotifier = nullptr;
+    }
+    IOService::stop(provider);
 }
 

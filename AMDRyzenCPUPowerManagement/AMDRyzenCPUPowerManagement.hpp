@@ -73,7 +73,9 @@ extern pmRyzen_symtable_t pmRyzen_symtable;
  * Offset table: https://github.com/torvalds/linux/blob/master/drivers/hwmon/k10temp.c#L78
  */
 typedef struct tctl_offset {
-    uint8_t model;
+    // 0.7.6 (FR-K3): This field holds the CPU *family* (k10temp's table is
+    // keyed by family 17h); it was misleadingly named "model".
+    uint8_t family;
     char const *id;
     int offset;
 } TempOffset;
@@ -129,6 +131,8 @@ public:
     static constexpr uint32_t kMSR_PERF_CTR_0 = 0xC0010004;
     static constexpr uint32_t kMSR_PERF_IRPC = 0xC00000E9;
     static constexpr uint32_t kMSR_CSTATE_ADDR = 0xC0010073;
+    // 0.7.6 (FR-K4): PCI vendor ID of the AMD root complex (PCI 00:00.0).
+    static constexpr uint16_t kAMDPCIVendorID = 0x1022;
     
     
 //    static constexpr uint32_t EF = 0x88;
@@ -198,7 +202,11 @@ public:
                     uint8_t *readOkOut = nullptr);
     void updatePstateCache(const uint64_t *buf, uint8_t readOkMask = 0xff);
     bool verifyPstateTable(const uint64_t *expected, bool allowLog = false);
-    bool writePstate(const uint64_t *buf);
+    // 0.7.6 (FR-K11): Returns kIOReturnSuccess, kIOReturnBadArgument (rejected
+    // before any MSR was written) or kIOReturnIOError (readback mismatch).
+    IOReturn writePstate(const uint64_t *buf);
+    IOReturn validatePstateWrite(const uint64_t *buf);
+    void captureFirmwarePstate();
     bool restoreWakeState();
     bool verifyWakePstate();
     
@@ -221,9 +229,13 @@ public:
     uint32_t cpuCacheL2_perCore;
     uint32_t cpuCacheL3;
     
-    char boardVender[BASEBOARD_STRING_MAX]{};
-    char boardName[BASEBOARD_STRING_MAX]{};
+    // 0.7.6 (FR-K8): One extra byte so the strings are always NUL terminated,
+    // even when the EFI variable fills the whole BASEBOARD_STRING_MAX bytes.
+    char boardVender[BASEBOARD_STRING_MAX + 1]{};
+    char boardName[BASEBOARD_STRING_MAX + 1]{};
     bool boardInfoValid = false;
+    // 0.7.6 (FR-U5): Bounded number of EFI variable lookups (boot + user retries).
+    uint8_t boardInfoFetchAttempts = 0;
     
     
     /**
@@ -253,6 +265,12 @@ public:
     // (0 fails the fid/dfsId validity check) rather than as kalloc garbage.
     uint64_t PStateDef_perCore[8] {};
     float PStateDefClock_perCore[8] {};
+    // 0.7.6 (FR-K11): First P-state table read after boot (firmware values,
+    // including the boot-time P1 rewrite). Never overwritten afterwards: it is
+    // the reference voltage envelope that user P-state writes are checked
+    // against.
+    uint64_t firmwarePstateDef[8] {};
+    bool firmwarePstateValid = false;
     bool cpbSupported;
 
     // Per-CPU flag: the HWCR init (setting bit 30) failed on this CPU and has
@@ -299,6 +317,10 @@ public:
     
     bool disablePrivilegeCheck = false;
     uint16_t savedSMCChipIntel = 0;
+    // 0.7.6 (FR-S5): The LPC probe runs once per boot. It writes chip-entry key sequences to
+    // ports 0x2E/0x4E, which on a laptop can reach the embedded controller; it used to run
+    // again every time the fan window opened on a machine without a supported chip.
+    bool superIOProbed = false;
     uint16_t kextloadAlerts = 0;
 
     kern_return_t (*kunc_alert)(int,unsigned,const char*,const char*,const char*,
@@ -306,11 +328,16 @@ public:
     
     
     ISSuperIOSMCFamily *superIO{nullptr};
+    // 0.7.6 (FR-U7): Serializes every Super I/O access (user client selectors
+    // 90-97 and the teardown in stop()).
+    IOLock *superIOLock{nullptr};
     
 private:
-    IOWorkLoop *workLoop;
-    IOTimerEventSource *timerEvent_main;
-    IOTimerEventSource *timerEvent_tempe;
+    // 0.7.6 (FR-K5): Explicitly null so stop()/failure paths can tell what was
+    // actually created.
+    IOWorkLoop *workLoop{nullptr};
+    IOTimerEventSource *timerEvent_main{nullptr};
+    IOTimerEventSource *timerEvent_tempe{nullptr};
     
     bool serviceInitialized = false;
     
@@ -351,7 +378,8 @@ private:
     
     CPUInfo::CpuTopology cpuTopology {};
     
-    IOPCIDevice *fIOPCIDevice;
+    // 0.7.6 (FR-K4): Retained in getPCIService(), released in free().
+    IOPCIDevice *fIOPCIDevice{nullptr};
     
     KernelPatcher *liluKernelPatcher;
     
@@ -359,7 +387,8 @@ private:
     
     SleepState sleepState;
     
-    void initWorkLoop();
+    bool initWorkLoop();
+    void teardownWorkLoop();
     void stopWorkLoop();
     void resumeWorkLoop();
 };

@@ -13,8 +13,8 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
     
     var timer : Timer?
     
-    var vaildStatesClock : [Float] = []
-    var vaildStateIndexes : [Int] = []
+    var validStatesClock : [Float] = []
+    var validStateIndexes : [Int] = []
     
     @IBOutlet weak var basicLabel: NSTextField!
     @IBOutlet weak var overviewSpeedShift: CPUSpeedShiftView!
@@ -51,28 +51,61 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         """, comment: "Instructions for exposing motherboard information in OpenCore")
         alert.alertStyle = .informational
         alert.addButton(withTitle: NSLocalizedString("Done", comment: "Button title to close the alert"))
-        alert.beginSheetModal(for: view.window!, completionHandler: nil)
+        presentAlert(alert)
+    }
+    
+    private func presentAlert(_ alert: NSAlert) {
+        if let window = view.window {
+            alert.beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            alert.runModal()
+        }
+    }
+    
+    /// 0.7.6 (FR-A3): Tell the user when the driver refused a change instead of silently
+    /// snapping the checkbox back.
+    private func reportRefusal(_ result: kern_return_t) {
+        guard result != KERN_SUCCESS else { return }
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("The Change Was Not Applied", comment: "Alert title shown when the driver refuses a power setting change")
+        if result == kIOReturnNotPrivileged {
+            alert.informativeText = NSLocalizedString("""
+            Changing this setting needs administrator rights.
+
+            Approve the request in the driver's dialog ('Once' or 'Until Process Terminate'), run AMD Power Gadget as root, or boot with '-amdpnopchk'.
+            """, comment: "Alert message shown when a power setting change is refused for lack of privilege")
+        } else {
+            alert.informativeText = String(format: NSLocalizedString("The driver returned error 0x%08X.", comment: "Alert message with the driver's error code"), UInt32(bitPattern: result))
+        }
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: NSLocalizedString("Done", comment: "Button title to close the alert"))
+        presentAlert(alert)
     }
     @IBOutlet weak var cpbSupportedBox: NSButton!
     @IBOutlet weak var cpbEnabledBox: NSButton!
     @IBAction func cpbEnabledBox(_ sender: Any) {
-        ProcessorModel.shared.setCPB(enabled: cpbEnabledBox.state == .on)
+        let result = ProcessorModel.shared.setCPB(enabled: cpbEnabledBox.state == .on)
         updateCPB()
+        reportRefusal(result)
     }
     
     @IBOutlet weak var asaBox: NSButton!
     @IBAction func onASA(_ sender: Any) {
-        ProcessorModel.shared.setPPM(enabled: asaBox.state == .on)
+        let result = ProcessorModel.shared.setPPM(enabled: asaBox.state == .on)
 
-        overviewSpeedShift.setOptions(newOptions: nil, selection: asaBox.state == .on ? -1 : 0)
+        if result == KERN_SUCCESS {
+            overviewSpeedShift.setOptions(newOptions: nil, selection: asaBox.state == .on ? -1 : 0)
+        }
 
         updateASA()
+        reportRefusal(result)
     }
     
     @IBOutlet weak var lpmBox: NSButton!
     @IBAction func onLPM(_ sender: Any) {
-        ProcessorModel.shared.setLPM(enabled: lpmBox.state == .on)
+        let result = ProcessorModel.shared.setLPM(enabled: lpmBox.state == .on)
         updateLPM()
+        reportRefusal(result)
     }
     
     @IBOutlet weak var topLabel1: NSTextField!
@@ -99,13 +132,19 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
     }
     
     @IBAction func fanControlButton(_ sender: Any) {
-        SystemMonitorViewController.launch()
+        // ASUS laptops: the embedded controller drives the fans; AsusSMC exposes the
+        // fan curve, and probing desktop Super I/O chips there is pointless.
+        if AsusSMC.shared.isLoaded {
+            AsusControlViewController.launch(forceFocus: true)
+        } else {
+            SystemMonitorViewController.launch()
+        }
     }
     
     override func viewDidLoad() {
         super.viewDidLoad()
-        vaildStatesClock = ProcessorModel.shared.getVaildPStateClocks()
-        vaildStateIndexes = ProcessorModel.shared.getVaildPStateIndexes()
+        validStatesClock = ProcessorModel.shared.getValidPStateClocks()
+        validStateIndexes = ProcessorModel.shared.getValidPStateIndexes()
         cpuFreqGraph.setup(totalCores: ProcessorModel.shared.getNumOfCore())
 
         sampleCPUGraph()
@@ -130,7 +169,7 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
     }
     
     override func viewWillAppear() {
-        view.window!.delegate = self
+        view.window?.delegate = self
         if timer == nil || !timer!.isValid{
             timer = Timer.scheduledTimer(withTimeInterval: updateTime, repeats: true, block: { (_) in
                 self.sampleCPUGraph()
@@ -153,17 +192,18 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         let metric = ProcessorModel.shared.getMetric(forced: true)
         let load = ProcessorModel.shared.getLoadIndex()
         let a = ProcessorModel.shared.getInstructionDelta()
-        let freqs = Array(metric[3...metric.count-1])
+        // 0.7.6 (FR-A2): metric[3...] and freqs.max()! crashed on a short or empty reply.
+        let freqs = ProcessorModel.shared.coreFrequencies(from: metric)
         
         // An empty state list (all P-states disabled, or the table has not
         // been read yet) would make the graph force-unwrap an empty array.
-        if !vaildStatesClock.isEmpty {
-            cpuFreqGraph.setFreqData(data: Array(metric[3...metric.count-1]),
-                                     states: vaildStatesClock, load: load)
+        if !validStatesClock.isEmpty && !freqs.isEmpty {
+            cpuFreqGraph.setFreqData(data: freqs,
+                                     states: validStatesClock, load: load)
         }
 
-        freqMax = max(freqMax, freqs.max()!)
-        instDelta += a.reduce(0, +)
+        freqMax = max(freqMax, freqs.max() ?? 0)
+        instDelta = instDelta &+ a.reduce(0, &+)
 
         if sumCount >= Int(1 / updateTime) {
             
@@ -173,32 +213,38 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
             sumCount = 0
             freqMax = 0
             instDelta = 0
+            // 0.7.6 (FR-A5): Re-read the P-state table once per second, not on every
+            // 250 ms tick (two driver calls per tick for a table that rarely changes).
+            updatePStateDef()
         } else {
             sumCount += 1
         }
-        updatePStateDef()
     }
     
     @IBAction func onOverviewSpeedStep(_ sender: Any) {
         let selected = overviewSpeedShift.selectedItem
-        guard vaildStateIndexes.indices.contains(selected) else { return }
-        ProcessorModel.shared.setPPM(enabled: false)
-        // Log the speed to be set to the system log, with a textual description
-        print("set speed:", vaildStateIndexes[selected])
-        ProcessorModel.shared.setPState(state: vaildStateIndexes[selected])
-        // Print the currently set speed
-        print("current speed:", ProcessorModel.shared.getPState())
+        guard validStateIndexes.indices.contains(selected) else { return }
+        var result = ProcessorModel.shared.setPPM(enabled: false)
+        if result == KERN_SUCCESS {
+            result = ProcessorModel.shared.setPState(state: validStateIndexes[selected])
+        }
         updateASA()
+        updatePStateDef()
+        reportRefusal(result)
     }
     
     func setupOverview() {
         let id = ProcessorModel.shared.cpuidBasic
-        let supported = id[7] == 1 ? NSLocalizedString("Yes", comment: "CPU support status: supported") : NSLocalizedString("Not yet :)", comment: "CPU support status: not yet supported")
+        let supported = id.count > 7 && id[7] == 1 ? NSLocalizedString("Yes", comment: "CPU support status: supported") : NSLocalizedString("Not yet :)", comment: "CPU support status: not yet supported")
         
-        let memGB = Int(ProcessorModel.shared.systemConfig["mem"]!)! / 1024
+        // 0.7.6 (FR-A2): No force-unwraps on the system configuration (a machine without a
+        // "display" PCI device has no "gpu" entry, which crashed the Power Tool).
+        let config = ProcessorModel.shared.systemConfig
+        let unknown = NSLocalizedString("Unknown", comment: "Placeholder shown when a system value is not available")
+        let memGB = (Int(config["mem"] ?? "") ?? 0) / 1024
         var storageGB = "?"
-        if let rs = ProcessorModel.shared.systemConfig["rs"] {
-            storageGB = "\(Int(rs)! / 1024)"
+        if let rs = config["rs"], let rsMB = Int(rs) {
+            storageGB = "\(rsMB / 1024)"
         }
          
         basicLabel.stringValue = String(format: NSLocalizedString("""
@@ -216,13 +262,13 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         AMDRyzenCPUPowerManagement:
           Version: %@, CPU Supported: %@
         """, comment: "System information overview shown in the power tool"),
-        ProcessorModel.shared.systemConfig["cpu"]!,
+        config["cpu"] ?? unknown,
         UInt32(id[0]), UInt32(id[1]), UInt32(id[2]), UInt32(id[3]), UInt32(id[4] * id[2]), UInt32(id[5] * id[2] / 1024), UInt32(id[6] / 1024),
         ProcessorModel.shared.boardName,
-        ProcessorModel.shared.boardVender,
-        ProcessorModel.shared.systemConfig["gpu"]!,
+        ProcessorModel.shared.boardVendor,
+        config["gpu"] ?? unknown,
         memGB, storageGB,
-        ProcessorModel.shared.systemConfig["os"]!,
+        config["os"] ?? unknown,
         ProcessorModel.shared.AMDRyzenCPUPowerManagementVersion,
         supported)
         if ProcessorModel.shared.boardValid {
@@ -232,12 +278,12 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
     
     func updatePStateDef() {
         ProcessorModel.shared.refreshPStateDef()
-        vaildStatesClock = ProcessorModel.shared.getVaildPStateClocks()
-        vaildStateIndexes = ProcessorModel.shared.getVaildPStateIndexes()
+        validStatesClock = ProcessorModel.shared.getValidPStateClocks()
+        validStateIndexes = ProcessorModel.shared.getValidPStateIndexes()
         let pstateCur = ProcessorModel.shared.getPState()
         let s = ProcessorModel.shared.getPPM()
-        let pdt = vaildStatesClock.map{ String(format: NSLocalizedString("%dMHz", comment: "Frequency of a speed step option"), Int($0)) }
-        let selection = s ? -1 : (vaildStateIndexes.firstIndex(of: pstateCur) ?? -1)
+        let pdt = validStatesClock.map{ String(format: NSLocalizedString("%dMHz", comment: "Frequency of a speed step option"), Int($0)) }
+        let selection = s ? -1 : (validStateIndexes.firstIndex(of: pstateCur) ?? -1)
         overviewSpeedShift.setOptions(newOptions: pdt, selection: selection)
     }
     
