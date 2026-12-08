@@ -1,8 +1,8 @@
 SMCAMDProcessor
 ========
-[![Github release](https://img.shields.io/github/downloads/htmambo/SMCAMDProcessor/total.svg?color=pink)](https://github.com/htmambo/SMCAMDProcessor/releases)
-![Github release](https://img.shields.io/github/repo-size/htmambo/SMCAMDProcessor.svg?color=blue)
-[![Continuous Delivery](https://github.com/htmambo/SMCAMDProcessor/actions/workflows/main.yml/badge.svg)](https://github.com/htmambo/SMCAMDProcessor/actions/workflows/main.yml)
+[![Github release](https://img.shields.io/github/downloads/XChikuX/SMCAMDProcessor/total.svg?color=pink)](https://github.com/XChikuX/SMCAMDProcessor/releases)
+![Github release](https://img.shields.io/github/repo-size/XChikuX/SMCAMDProcessor.svg?color=blue)
+[![Continuous Delivery](https://github.com/XChikuX/SMCAMDProcessor/actions/workflows/main.yml/badge.svg)](https://github.com/XChikuX/SMCAMDProcessor/actions/workflows/main.yml)
 
 Original [README.md](https://github.com/htmambo/SMCAMDProcessor/blob/master/README_EN.md)  
 
@@ -13,6 +13,32 @@ This is my fork of [trulyspinach/SMCAMDProcessor](https://github.com/trulyspinac
 2. Added SMC key output for CPU power and GPU temperature;  
 3. AMDRyzenCPUPowerManagement.kext now supports setting the boot-time CPB state and frequency definition;  
 4. Restores the pre-sleep CPB state and frequency settings after waking from sleep.  
+
+This repository (XChikuX) builds on the [htmambo](https://github.com/htmambo/SMCAMDProcessor) fork.
+
+## What's new in 0.7.6
+
+- **P-states:** the boot-time P1 step (80% of P0) is now written on every CPU, so it no longer shows as disabled after boot. P-state edits are checked against the firmware's own table before anything is written.
+- **Privilege:** changing P-state, CPB, PPM or LPM, or probing the fan chip, now needs root, the `-amdpnopchk` boot argument, or your approval in a kernel dialog.
+- **Stability:** many crash and bounds fixes across the kext, the user client, the SMC plugin and the app.
+- **Fan chips:** Nuvoton NCT6683/67xx and ITE IT87 control and restore now follow Linux hwmon and LibreHardwareMonitor.
+- **SMC keys:** `VC0C` is no longer published (it carried watts, not volts).
+- **Privacy:** the app no longer sends your system configuration or chip ID to a remote server.
+- **ASUS laptops:** with [AsusSMC](https://github.com/hieplpvip/AsusSMC) loaded, the app adds **ASUS Controls**:
+  - live fan speeds;
+  - battery charge limit (60 / 80 / 100%);
+  - custom CPU and GPU fan curves (needs AsusSMC 1.4.3-wmifix3).
+
+  Changes ask for an administrator password. A custom curve lasts until the fan mode changes (Fn+F5).
+
+Details: [docs/Task/Active/FULL_REVIEW_FIX_AND_ASUS_PLAN.md](docs/Task/Active/FULL_REVIEW_FIX_AND_ASUS_PLAN.md).
+
+## Boot arguments
+
+Argument|Effect
+---|---
+`-amdpdbg`|Verbose power-management logging
+`-amdpnopchk`|Skip the privilege check for hardware changes
 
 ## New properties in AMDRyzenCPUPowerManagement.kext:
 
@@ -33,6 +59,8 @@ and outputs `build/Release.zip` (after extraction, its root contains `AMDRyzenCP
 
 Common options: `--clean` (full rebuild), `--configuration Debug`, `--skip-deps`, `--no-zip`, `--help`.
 
+The dependencies are pinned: Lilu 1.7.2 (verified by SHA-256) and VirtualSMC 1.3.8 (verified by commit). Building needs macOS with Xcode. CI builds on GitHub Actions (`macos-latest`) and uploads `build/Release.zip`.
+
 > The kext version number is maintained centrally via `AMDRYZEN_KEXT_VERSION` in the project file; change it in that single place when bumping the version.
 
 # Screenshots
@@ -46,6 +74,8 @@ Common options: `--clean` (full rebuild), `--configuration Debug`, `--skip-deps`
 
 ## Notes
 * I know `nothing` about macOS kernel development; my modifications to this software project are purely because I `enjoy tinkering`.
+
+* Test on a machine with an EFI backup, not on a system that matters.
 
 * I accept no liability for any loss or damage caused by your use of this software!
 
