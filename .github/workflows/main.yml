@@ -23,7 +23,10 @@ jobs:
     # macos-latest is now Apple Silicon (arm64); build on the Intel macOS 26 image.
     runs-on: macos-26-intel
     steps:
-      - uses: actions/checkout@v4
+      # 0.7.7 (FR-B8): Latest majors, verified against the upstream releases: checkout
+      # v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2. All three run on Node 24
+      # and need Actions Runner 2.327.1 or newer, which the hosted runners already have.
+      - uses: actions/checkout@v7
         with:
           submodules: "recursive"
 
@@ -32,27 +35,53 @@ jobs:
         run: ./Scripts/build.sh --clean
 
       - name: Upload to Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Artifacts
           path: build/Release.zip
+          # 0.7.7 (FR-B8): Default is "warn": a missing archive would leave an empty artifact
+          # and only surface later, in the release job, as "nothing to publish".
+          if-no-files-found: error
 
   release:
     name: Attach Package to Release
     needs: build
-    if: github.event_name == 'release'
+    # 0.7.7 (FR-B8): A published release, or a pushed tag. The condition used to be
+    # github.event_name == 'release' alone, so the job was skipped on every run of this
+    # repository: it has no releases and no tags, so the release event never fired and
+    # only push/workflow_dispatch runs existed.
+    if: github.event_name == 'release' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # 0.7.7 (FR-B8): Same-run artifact downloads use the runner's runtime token, but keep
+      # the scope explicit so the job is not dependent on that detail.
+      actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: Artifacts
           path: build
 
-      - name: Upload
+      - name: Attach to release
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "$TAG" build/Release.zip --clobber
+        run: |
+          set -euo pipefail
+          if [ ! -f build/Release.zip ]; then
+            echo "::error::build/Release.zip is missing from the downloaded artifact"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/Release.zip --clobber
+          else
+            # No release for this tag yet, so publish one with the package attached. gh
+            # uploads the assets to a draft and then publishes it. --verify-tag aborts
+            # instead of creating the tag at the default branch head. The fallback covers
+            # a release that appeared in between (a tag push and the matching release
+            # event start two runs for the same tag).
+            gh release create "$TAG" build/Release.zip --title "$TAG" --generate-notes --verify-tag \
+              || gh release upload "$TAG" build/Release.zip --clobber
+          fi

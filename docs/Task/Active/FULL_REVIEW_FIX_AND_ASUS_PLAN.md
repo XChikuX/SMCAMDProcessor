@@ -104,6 +104,10 @@ The same round added an "ASUS Controls" UI. It covers the battery charge limit a
 | FR-B2 | Pinned dependencies: Lilu 1.7.2 (SHA-256 verified) and VirtualSMC 1.3.8 (commit verified). |
 | FR-B3 | CI permissions: the build job is `contents: read`; a separate release job gets `contents: write`. Pushes build only on master and tags. |
 | FR-B4 | `.gitignore` covers only `xcuserdata/` and `*.xcuserstate`. A stray user's scheme plist was untracked. |
+| FR-B5 | A failed scheme prints the compiler diagnostics themselves first (the log tail is mostly the failing command line, thousands of characters); on GitHub Actions they also become `::error` annotations, so they show on the run page. |
+| FR-B6 | CI builds on `macos-26-intel`. The kexts are x86_64-only (AMD Zen hackintosh), and `macos-latest` is now Apple Silicon (arm64). |
+| FR-B7 | Xcode's "Custom" build location preference (Settings > Locations > Advanced, `IDECustomBuildProductsPath`) overrides `-derivedDataPath`, so the products went elsewhere and the archive step packaged stale ones from an earlier run. Build settings given on the command line take precedence over that preference, and every product must come from the current run (Xcode touches each bundle at the end of a build, even an incremental one). |
+| FR-B8 | CI actions updated to their latest majors: `actions/checkout` v7, `actions/upload-artifact` v7, `actions/download-artifact` v8. The release job now also runs on a pushed tag (it used to need the `release` event alone, and this repository had no releases and no tags, so it was skipped on every run), and it publishes the release when the tag has none, so the package is actually attached. The artifact upload fails when `build/Release.zip` is missing instead of warning. |
 
 ## 4. AsusSMC Controls (FR-AS1–AS3)
 
