@@ -21,7 +21,13 @@
 //    LPM <0|1>             low power mode
 //
 //  The helper also applies the stored fan profile when it starts (at boot) and after wake, so
-//  the steeper fan curve protects the laptop even when the app is not running.
+//  the right curve is in place even when the app is not running.
+//
+//  0.7.7 (FR-H3): The app keeps using an installed helper as long as it speaks the current
+//  `protocolVersion` (PING answers "OK pong <version>"), so rebuilding or updating the app
+//  does not ask for the administrator password again. Bump `protocolVersion` whenever the
+//  helper's behaviour changes (its commands, the fan policy or the fan keeper): only then is
+//  the user asked to update it.
 //
 
 import Cocoa
@@ -34,6 +40,9 @@ enum PrivilegedHelper {
     static let socketPath = "/var/run/" + label + ".sock"
     static let policyPath = "/var/db/" + label + ".fan"
     static let flag = "--apg-helper"
+    /// 1: helpers from before versioning (PING answered "OK pong").
+    /// 2: AsusSMC's curves are written unchanged, without the app's tail (FR-AS9).
+    static let protocolVersion = 2
 
     enum Reply {
         case ok(String)
@@ -43,27 +52,42 @@ enum PrivilegedHelper {
 
     // MARK: - App side
 
-    /// The installed copy is byte-for-byte this executable.
-    static var isCurrent: Bool {
-        guard let executable = Bundle.main.executablePath,
-              FileManager.default.fileExists(atPath: toolPath) else { return false }
-        return FileManager.default.contentsEqual(atPath: executable, andPath: toolPath)
-    }
-
     private static var userDeclined = false
+    /// The running helper's protocol version, once asked; nil until then or when none answers.
+    private static var checkedVersion: Int?
+
+    /// The protocol version of the helper that is running: nil when none answers, 1 for a
+    /// helper from before versioning.
+    private static func runningVersion() -> Int? {
+        guard case .ok(let text) = request("PING", timeout: 2) else { return nil }
+        let words = text.split(separator: " ")
+        return words.count >= 2 ? (Int(words[1]) ?? 1) : 1
+    }
 
     /// Sends one command. Installs (or updates) the helper first when needed, after asking.
     /// `.unavailable` means the helper could not be used: the caller falls back to its own
     /// way of asking for privileges.
     static func send(_ line: String) -> Reply {
-        if isCurrent {
+        let running = checkedVersion ?? runningVersion()
+        checkedVersion = running
+        // 0.7.7 (FR-H3): A helper that speaks this version is used as it is, even when this
+        // app was rebuilt since it was installed: no new password prompt.
+        if let running = running, running >= protocolVersion {
+            let reply = request(line)
+            if case .unavailable = reply { checkedVersion = nil } else { return reply }
+        }
+        if !userDeclined, install() {
+            checkedVersion = nil
+            for _ in 0..<20 {
+                let reply = request(line)
+                if case .unavailable = reply { Thread.sleep(forTimeInterval: 0.25) } else { return reply }
+            }
+            return .unavailable
+        }
+        // Update declined: an older helper still runs the same commands.
+        if running != nil {
             let reply = request(line)
             if case .unavailable = reply {} else { return reply }
-        }
-        guard !userDeclined, install() else { return .unavailable }
-        for _ in 0..<20 {
-            let reply = request(line)
-            if case .unavailable = reply { Thread.sleep(forTimeInterval: 0.25) } else { return reply }
         }
         return .unavailable
     }
@@ -116,7 +140,7 @@ enum PrivilegedHelper {
             ? NSLocalizedString("Update the AMD Power Gadget helper?", comment: "Helper install alert title (update)")
             : NSLocalizedString("Set up the AMD Power Gadget helper?", comment: "Helper install alert title")
         alert.informativeText = NSLocalizedString("""
-        This needs your administrator password once.
+        This needs your administrator password once. Later versions of the app ask again only when the helper itself changes.
 
         The helper lets AMD Power Gadget change the CPU speed step, the battery charge limit and the fan profile without asking for the password every time. It also applies the fan profile at startup. It runs only those commands and only for the user who is logged in.
 
@@ -301,7 +325,7 @@ enum HelperDaemon {
         guard let command = words.first else { reply("ERR empty request"); return }
         switch command {
         case "PING":
-            reply("OK pong")
+            reply("OK pong \(PrivilegedHelper.protocolVersion)")
         case "ASMC":
             guard words.count == 3, let data = AsusSMCPrivilegedWrite.decodeHex(words[2]) else { reply("ERR bad arguments"); return }
             smcLock.lock(); defer { smcLock.unlock() }

@@ -178,10 +178,12 @@ class StatusbarController {
         guard let m = menu else {return}
         var item = NSMenuItem(title: NSLocalizedString("AMD Power Gadget", comment: "Status bar menu item opening the power gadget window"), action: #selector(gadget), keyEquivalent: ""); item.target = self
         m.addItem(item)
-        item = NSMenuItem(title: NSLocalizedString("SMC Fans", comment: "Status bar menu item opening the fan control window"), action: #selector(fans), keyEquivalent: ""); item.target = self
-        m.addItem(item)
-        // Only on ASUS laptops running AsusSMC.
-        if AsusSMC.shared.isLoaded {
+        // 0.7.7 (FR-A11): ASUS laptops running AsusSMC get ASUS Controls instead of SMC Fans
+        // (they have no Super I/O fan chip).
+        if !AsusSMC.shared.isLoaded {
+            item = NSMenuItem(title: NSLocalizedString("SMC Fans", comment: "Status bar menu item opening the fan control window"), action: #selector(fans), keyEquivalent: ""); item.target = self
+            m.addItem(item)
+        } else {
             item = NSMenuItem(title: NSLocalizedString("ASUS Controls", comment: "Status bar menu item opening the ASUS charge limit and fan curve window"), action: #selector(asus), keyEquivalent: ""); item.target = self
             m.addItem(item)
         }

@@ -92,6 +92,7 @@ The same round added an "ASUS Controls" UI. It covers the battery charge limit a
 | FR-A6 | Polling timers are invalidated when their window closes. |
 | FR-A7 | P-state editor changes: <ul><li>keeps the raw MSR bits;</li><li>9-bit VID;</li><li>rejects values wider than a field;</li><li>validated import and export;</li><li>alerts for the driver's error codes.</li></ul> |
 | FR-A10 | One window: the Power Gadget graphs (Frequency, Temperature, Power, and a new Fan graph) sit in a 2 × 2 grid to the right of the Power Tool controls; the separate Gadget window (`ViewController.swift` and its storyboard scenes) is gone, and every menu opens the combined window. The fan graph reads F0Ac/F1Ac on AsusSMC, or the fastest Super I/O fan once SMC Fans has found the chip (it never starts the probe itself). `GraphView` now follows size changes, its background gradient covers views taller than wide, and a series at 0 (a stopped fan) no longer adds a grid line per sample. |
+| FR-A11 | On ASUS laptops running AsusSMC, "SMC Fans" (the desktop Super I/O fan window) is hidden from the app and status-bar menus, and anything that would open it opens ASUS Controls. A laptop has no Super I/O fan chip: the probe answers chip ID FF and the table stays empty. |
 | FR-H1 | The launch helper quits if the app is already running. |
 
 ### Build, CI, repository
@@ -200,6 +201,11 @@ These items came from the user's list after the first deploy. Most of them lande
 
 - **Auto curve:** Auto wrote the stock firmware curve unchanged (Balanced: 69% at 98 °C). That is what applies with Automatic Speed Adjustment on and what the helper applied at boot, so the G14 still ran the curve that hangs it at 91–94 °C. Every profile now gets the steep tail. On the G14 that gives CPU Balanced 88 °C 72%, 90 °C 84%, 92 °C 94%, 94 °C 100%.
 - **Profiles follow the CPU setting:** a manual step now offers only its own profile (3300 Turbo, 2640 Balanced, 1600 Silent), with no Auto alternative. The helper applies the profile the live CPU settings call for at boot and after wake: CPB → Turbo, Automatic Speed Adjustment → Auto, otherwise the step's profile.
+
+### Tuned curves from AsusSMC, helper versioning (FR-AS9, FR-H3)
+
+- **FR-AS9:** the user tunes the fan curves in AsusSMC itself, which reports them in FC0R–FC2R and FG0R–FG2R. The app and helper write the curve of the chosen mode to FCST/FGST unchanged, on every AsusSMC version. The CPU setting only picks which one: 3300 Turbo, 2640 Balanced, 1600 Silent, Automatic Speed Adjustment Balanced, Core Performance Boost Turbo. The app's own steep tail (FR-AS8) is removed. A curve must still pass the kext's write rules, which the app checks before writing (8 points, never decreasing, hottest point ≤ 100 °C and ≥ 60 %). The stock Silent curves (41 % / 45 % at 98 °C) fail that rule, so Silent is refused until AsusSMC reports a tuned curve.
+- **FR-H3:** the app used to treat the helper as outdated unless it was byte-for-byte the app's executable, so every rebuild asked for the administrator password again. The helper now reports `PrivilegedHelper.protocolVersion` in its PING reply, and the app keeps using any helper that speaks the current version. Bump the version only when the helper's behaviour changes. Version 2 is FR-AS9, so installing this build asks once more.
 
 ## 5. Remaining Validation (user)
 

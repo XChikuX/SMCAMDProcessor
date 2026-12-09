@@ -28,6 +28,12 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
     
     static var activeSelf : SystemMonitorViewController?
     static func launch(forceFocus: Bool = false) {
+        // 0.7.7 (FR-A11): ASUS laptops have no Super I/O fan chip (the probe answers chip ID
+        // FF and the table stays empty); their fans are in ASUS Controls.
+        if AsusSMC.shared.isLoaded {
+            AsusControlViewController.launch(forceFocus: true)
+            return
+        }
         if let vc = SystemMonitorViewController.activeSelf {
             vc.view.window?.orderFrontRegardless()
         } else {

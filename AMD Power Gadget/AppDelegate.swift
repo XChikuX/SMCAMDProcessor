@@ -62,6 +62,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     /// 0.7.6 (FR-AS3): On ASUS laptops running AsusSMC, add "ASUS Controls…" to the main
     /// menu, right after the item that opens the fan window.
+    /// 0.7.7 (FR-A11): ...and hide "SMC Fans", which has nothing to show there.
     private func addAsusMenuItem() {
         guard AsusSMC.shared.isLoaded, let mainMenu = NSApp.mainMenu else { return }
         func find(in menu: NSMenu) -> (NSMenu, Int)? {
@@ -75,6 +76,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                               action: #selector(asusControls(_:)), keyEquivalent: "")
         item.target = self
         if let (menu, index) = find(in: mainMenu) {
+            menu.items[index].isHidden = true
             menu.insertItem(item, at: index + 1)
         } else if let firstMenu = mainMenu.items.first?.submenu {
             firstMenu.addItem(item)
