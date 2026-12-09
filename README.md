@@ -4,7 +4,7 @@ SMCAMDProcessor
 ![Github release](https://img.shields.io/github/repo-size/XChikuX/SMCAMDProcessor.svg?color=blue)
 [![Continuous Delivery](https://github.com/XChikuX/SMCAMDProcessor/actions/workflows/main.yml/badge.svg)](https://github.com/XChikuX/SMCAMDProcessor/actions/workflows/main.yml)
 
-Original [README.md](https://github.com/htmambo/SMCAMDProcessor/blob/master/README_EN.md)  
+Original [README](README_EN.md)  
 
 # About
 This is my fork of [trulyspinach/SMCAMDProcessor](https://github.com/trulyspinach/SMCAMDProcessor) with some modifications. All code was ported from the community. Currently implemented:  
@@ -87,4 +87,4 @@ The dependencies are pinned: Lilu 1.7.2 (verified by SHA-256) and VirtualSMC 1.3
 
 * I accept no liability for any loss or damage caused by your use of this software!
 
-[![stats](https://github-readme-stats.vercel.app/api?username=htmambo&theme=radical)](https://github.com/anuraghazra/github-readme-stats)
+[![stats](https://github-readme-stats.vercel.app/api?username=XChikuX&theme=radical)](https://github.com/anuraghazra/github-readme-stats)

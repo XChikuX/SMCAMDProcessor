@@ -437,7 +437,7 @@ struct PowerInspector: View {
                     .tint(Pastel.link)
                 }
                 Link(NSLocalizedString("Check for Updates", comment: "Link to the project page"),
-                     destination: URL(string: "https://github.com/trulyspinach/SMCAMDProcessor")!)
+                     destination: URL(string: "https://github.com/XChikuX/SMCAMDProcessor/releases")!)
                     .tint(Pastel.link)
             }
         }

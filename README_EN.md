@@ -1,8 +1,8 @@
 SMCAMDProcessor
 ========
-[![Github release](https://img.shields.io/github/downloads/trulyspinach/SMCAMDProcessor/total.svg?color=pink)](https://github.com/trulyspinach/SMCAMDProcessor/releases)
-![Github release](https://img.shields.io/github/repo-size/trulyspinach/SMCAMDProcessor.svg?color=blue)
-[![Continuous Delivery](https://github.com/trulyspinach/SMCAMDProcessor/actions/workflows/main.yml/badge.svg)](https://github.com/trulyspinach/SMCAMDProcessor/actions/workflows/main.yml)
+[![Github release](https://img.shields.io/github/downloads/XChikuX/SMCAMDProcessor/total.svg?color=pink)](https://github.com/XChikuX/SMCAMDProcessor/releases)
+![Github release](https://img.shields.io/github/repo-size/XChikuX/SMCAMDProcessor.svg?color=blue)
+[![Continuous Delivery](https://github.com/XChikuX/SMCAMDProcessor/actions/workflows/main.yml/badge.svg)](https://github.com/XChikuX/SMCAMDProcessor/actions/workflows/main.yml)
 
 XNU kernel extension for power management and monitoring of AMD processors.
 Also comes with a plugin for [VirtualSMC](https://github.com/acidanthera/VirtualSMC) to export readings to other applications.
@@ -10,7 +10,7 @@ Also comes with a plugin for [VirtualSMC](https://github.com/acidanthera/Virtual
 ~~Please note that this release is at very initial stage of development, make sure you have a proper backup of your EFI folder and never run on any system that matters.~~
 This notice has been here since the very beginning of this repository. Although I still wouldn't consider it completely finished, many users, including me, have been running these kexts daily without any major issues. If it's your first time adding these kexts to your system, please ensure you have a backup of your EFI.
 
-Now you can also access the latest(and probably unstable) builds from [Github Action](https://github.com/trulyspinach/SMCAMDProcessor/actions).
+Now you can also access the latest(and probably unstable) builds from [Github Action](https://github.com/XChikuX/SMCAMDProcessor/actions).
 
 ## Installation
 
@@ -18,8 +18,8 @@ SMCAMDProcessor now comes in two separate binaries(kernel extensions):
 * `AMDRyzenCPUPowerManagement.kext` for all power management features. This kext is also required if you would like to use **AMD Power Gadget**.
 * `SMCAMDProcessor.kext` to publish readings to [VirtualSMC](https://github.com/acidanthera/VirtualSMC), which enables macOS applications like iStat to display sensor data. This kext depends on `AMDRyzenCPUPowerManagement.kext` to collect sensor data, thus must be loaded after.
 
-1. Download the kext(s) and application from [Release](https://github.com/trulyspinach/SMCAMDProcessor/releases) page.
-   * Optionally, you can instead download the latest(probably unstable) build from [Github Action](https://github.com/trulyspinach/SMCAMDProcessor/actions).
+1. Download the kext(s) and application from [Release](https://github.com/XChikuX/SMCAMDProcessor/releases) page.
+   * Optionally, you can instead download the latest(probably unstable) build from [Github Action](https://github.com/XChikuX/SMCAMDProcessor/actions).
 3. Add `AMDRyzenCPUPowerManagement.kext` to kext folder of your bootloader.
 4. Edit your bootloader's config file to make sure the kext is enabled.
 5. If you're using [VirtualSMC](https://github.com/acidanthera/VirtualSMC) you can also load `SMCAMDProcessor.kext` to publish sensor data.
@@ -67,7 +67,7 @@ Currently only a limited amount of SMC controllers are supported.
 #### If you like this project, please consider supporting it via:
 
 * Give it a star!
-* [Buy](https://ko-fi.com/trulyspinach) me a coffee.
+* Visit [hack.relite.me](https://hack.relite.me).
 
 * Open an issue(English only) if you encountered any problem or have suggestions.
 * or if you're a coding person, feel free to submit a pull request. DM me on Discord if you have any code related questions.
@@ -86,4 +86,4 @@ Currently only a limited amount of SMC controllers are supported.
 
 * With that being said, please bear with some of the spaghetti and not-idiomatic codes. Any criticism is much welcomed :)
 
-[![stats](https://github-readme-stats.vercel.app/api?username=trulyspinach&theme=radical)](https://github.com/anuraghazra/github-readme-stats)
+[![stats](https://github-readme-stats.vercel.app/api?username=XChikuX&theme=radical)](https://github.com/anuraghazra/github-readme-stats)

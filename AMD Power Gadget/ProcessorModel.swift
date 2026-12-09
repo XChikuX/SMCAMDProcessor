@@ -184,7 +184,7 @@ class ProcessorModel {
         let res = alert.runModal()
         
         if res == .alertSecondButtonReturn {
-            NSWorkspace.shared.open(URL(string: "https://github.com/trulyspinach/SMCAMDProcessor")!)
+            NSWorkspace.shared.open(URL(string: "https://github.com/XChikuX/SMCAMDProcessor/releases")!)
         }
         
         NSApplication.shared.terminate(self)
@@ -200,7 +200,7 @@ class ProcessorModel {
         let res = alert.runModal()
         
         if res == .alertSecondButtonReturn {
-            NSWorkspace.shared.open(URL(string: "https://github.com/trulyspinach/SMCAMDProcessor")!)
+            NSWorkspace.shared.open(URL(string: "https://github.com/XChikuX/SMCAMDProcessor/releases")!)
         }
     }
     

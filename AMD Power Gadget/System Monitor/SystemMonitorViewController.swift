@@ -77,7 +77,7 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
                 if AsusSMC.shared.isLoaded {
                     DispatchQueue.main.async { AsusControlViewController.launch(forceFocus: true) }
                 } else {
-                    NSWorkspace.shared.open(URL(string: "https://github.com/trulyspinach/SMCAMDProcessor/issues/66")!)
+                    NSWorkspace.shared.open(URL(string: "https://github.com/XChikuX/SMCAMDProcessor/issues")!)
                 }
             }
             

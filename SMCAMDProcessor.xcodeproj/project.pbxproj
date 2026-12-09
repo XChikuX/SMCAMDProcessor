@@ -480,7 +480,7 @@
 			attributes = {
 				LastSwiftUpdateCheck = 1250;
 				LastUpgradeCheck = 1140;
-				ORGANIZATIONNAME = trulyspinach;
+				ORGANIZATIONNAME = XChikuX;
 				TargetAttributes = {
 					B5011E9D242E01CC009FB2A2 = {
 						CreatedOnToolsVersion = 11.4;

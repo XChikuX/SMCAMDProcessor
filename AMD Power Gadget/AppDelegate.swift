@@ -19,7 +19,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     
     @IBAction func openPage(_ sender: Any) {
-        NSWorkspace.shared.open(URL(string: "https://github.com/trulyspinach/SMCAMDProcessor")!)
+        NSWorkspace.shared.open(URL(string: "https://github.com/XChikuX/SMCAMDProcessor")!)
     }
     
     // 0.7.7 (FR-A10): Power Gadget and Power Tool are one window now.
