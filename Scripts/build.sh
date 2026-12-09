@@ -125,6 +125,14 @@ IFS=$OLDIFS
 [ ${#ARCH_ARGS[@]} -gt 0 ] || die "--arch must not be empty"
 
 PRODUCTS_DIR="$DERIVED_DATA/Build/Products/$CONFIGURATION"
+# 0.7.7 (FR-B7): Xcode's "Custom" build location preference (Settings > Locations >
+# Advanced, IDECustomBuildProductsPath) overrides -derivedDataPath, so the products
+# went elsewhere and the archive step packaged stale ones from an earlier run. Build
+# settings given on the command line take precedence over that preference.
+BUILD_LOCATION_ARGS=(
+    "SYMROOT=$DERIVED_DATA/Build/Products"
+    "OBJROOT=$DERIVED_DATA/Build/Intermediates.noindex"
+)
 LOG_FILE="$ROOT/build/build.log"
 
 # ------------------------------------------------------- dependency preparation --
@@ -258,11 +266,11 @@ build_scheme() {
     if [ "$VERBOSE" -eq 1 ]; then
         xcodebuild -scheme "$scheme" -jobs 1 "${ARCH_ARGS[@]}" \
             -configuration "$CONFIGURATION" -derivedDataPath "$DERIVED_DATA" \
-            2>&1 | tee -a "$LOG_FILE"
+            "${BUILD_LOCATION_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
     else
         if ! xcodebuild -scheme "$scheme" -jobs 1 "${ARCH_ARGS[@]}" \
                 -configuration "$CONFIGURATION" -derivedDataPath "$DERIVED_DATA" \
-                >>"$LOG_FILE" 2>&1; then
+                "${BUILD_LOCATION_ARGS[@]}" >>"$LOG_FILE" 2>&1; then
             # 0.7.6 (FR-B5): The log tail is mostly the failing command line (thousands of
             # characters); print the compiler diagnostics themselves first. On GitHub Actions
             # they also become ::error annotations, so they show on the run page.
@@ -297,6 +305,11 @@ if [ "$DO_CLEAN" -eq 1 ]; then
     rm -rf "$DERIVED_DATA" "$OUT_DIR" "$ZIP_FILE"
 fi
 
+# 0.7.7 (FR-B7): Every product must come from this run (Xcode touches each bundle at the
+# end of a build, even an incremental one); see the check before archiving.
+BUILD_STAMP="$(mktemp -t apg-build-stamp)"
+trap 'rm -f "$BUILD_STAMP"' EXIT
+
 # Ordering requirement: APGLaunchHelper must be built before AMD Power Gadget,
 # because the latter's CopyFiles phase takes APGLaunchHelper.app from BUILT_PRODUCTS_DIR
 build_scheme "AMDRyzenCPUPowerManagement"
@@ -317,6 +330,8 @@ mkdir -p "$OUT_DIR"
 
 for product in "AMDRyzenCPUPowerManagement.kext" "SMCAMDProcessor.kext" "AMD Power Gadget.app"; do
     [ -e "$PRODUCTS_DIR/$product" ] || die "Build product missing: $PRODUCTS_DIR/$product"
+    [ "$PRODUCTS_DIR/$product" -nt "$BUILD_STAMP" ] \
+        || die "Stale build product (not built by this run): $PRODUCTS_DIR/$product. Check where build/build.log says it was linked."
     ditto "$PRODUCTS_DIR/$product" "$OUT_DIR/$product"
 done
 
