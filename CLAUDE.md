@@ -28,7 +28,7 @@ Fork (XChikuX, via htmambo) of [trulyspinach/SMCAMDProcessor](https://github.com
 - Useful flags: `--configuration Debug`, `--arch x86_64`, `--skip-deps`, `--no-zip`, `--verbose`, `--vsmc-ref <ref>`
 - Dependencies (Lilu.kext, VirtualSMC, MacKernelSDK submodule) are prepared automatically. They are pinned: Lilu 1.7.2 (SHA-256) and VirtualSMC 1.3.8 (commit), set in `build.sh`. Prebuilt kexts may be placed in `../sdk/` (outside the repo) to avoid network downloads; the script symlinks them in.
 - Build order matters: APGLaunchHelper must build before AMD Power Gadget (its CopyFiles phase embeds the helper). `build.sh` already handles this — don't build schemes out of order.
-- **Version**: single source of truth is `AMDRYZEN_KEXT_VERSION` in `SMCAMDProcessor.xcodeproj/project.pbxproj` (currently 0.7.6). Never bump `CURRENT_PROJECT_VERSION`/`MARKETING_VERSION` individually.
+- **Version**: single source of truth is `AMDRYZEN_KEXT_VERSION` in `SMCAMDProcessor.xcodeproj/project.pbxproj` (currently 0.7.7). Never bump `CURRENT_PROJECT_VERSION`/`MARKETING_VERSION` individually.
 
 CI (`.github/workflows/main.yml`, `macos-26-intel`) runs `./Scripts/build.sh --clean` and uploads `build/Release.zip`.
 - It runs on pushes to master and tags, on PRs, and by manual dispatch.

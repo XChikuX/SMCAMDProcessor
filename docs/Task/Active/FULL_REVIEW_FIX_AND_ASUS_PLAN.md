@@ -3,7 +3,7 @@
 **Status**: 🟡 Implemented, awaiting Xcode build and on-hardware validation
 **Created**: 2026-12-08
 **Creator**: Claude Code
-**Version**: stays 0.7.6 (`AMDRYZEN_KEXT_VERSION`); every change is tagged `// 0.7.6 (FR-xx):`
+**Version**: 0.7.7 (`AMDRYZEN_KEXT_VERSION`); every change is tagged `// 0.7.6 (FR-xx):` or `// 0.7.7 (FR-xx):`
 
 ## 1. Goals and Background
 
