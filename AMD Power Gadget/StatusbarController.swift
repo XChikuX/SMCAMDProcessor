@@ -144,7 +144,7 @@ class StatusbarController {
         switch NSApp.currentEvent?.type {
         case .leftMouseUp:
             NSApp.activate(ignoringOtherApps: true)
-            ViewController.launch(forceFocus: true)
+            PowerToolViewController.launch(forceFocus: true)
             
             
         case .rightMouseUp:
@@ -156,11 +156,8 @@ class StatusbarController {
         
     }
     
+    // 0.7.7 (FR-A10): Power Gadget and Power Tool are one window now.
     @objc func gadget(){
-        ViewController.launch(forceFocus: true)
-    }
-    
-    @objc func tool(){
         PowerToolViewController.launch(forceFocus: true)
     }
     
@@ -180,8 +177,6 @@ class StatusbarController {
         menu = NSMenu()
         guard let m = menu else {return}
         var item = NSMenuItem(title: NSLocalizedString("AMD Power Gadget", comment: "Status bar menu item opening the power gadget window"), action: #selector(gadget), keyEquivalent: ""); item.target = self
-        m.addItem(item)
-        item = NSMenuItem(title: NSLocalizedString("AMD Power Tool", comment: "Status bar menu item opening the power tool window"), action: #selector(tool), keyEquivalent: ""); item.target = self
         m.addItem(item)
         item = NSMenuItem(title: NSLocalizedString("SMC Fans", comment: "Status bar menu item opening the fan control window"), action: #selector(fans), keyEquivalent: ""); item.target = self
         m.addItem(item)

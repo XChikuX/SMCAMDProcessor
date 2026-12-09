@@ -11,6 +11,10 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
 
     var timer : Timer?
     
+    /// 0.7.7 (FR-A10): Set once the Super I/O chip was found, so the main window's fan graph
+    /// can read it without starting the probe (which may ask for approval) itself.
+    static private(set) var superIOConnected = false
+
     var numFans = 0
     var fanNames : [String] = []
     var driverLoaded = false
@@ -71,7 +75,10 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
                 }
             }
             
-        } else {driverLoaded = true}
+        } else {
+            driverLoaded = true
+            SystemMonitorViewController.superIOConnected = true
+        }
         
         // 0.7.6 (FR-A4): The chip-ID upload to bot1.spinach.wtf was removed.
         

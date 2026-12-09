@@ -58,6 +58,7 @@ class GraphView: NSView {
    
     var lastMaxGrid : CGFloat = 0
     var lastMinGrid : CGFloat = 0
+    private var hasRange = false
     
     var lines : [GraphViewLineLayer] = []
     
@@ -83,7 +84,7 @@ class GraphView: NSView {
         
         NSColor.white.setFill()
         dirtyRect.fill()
-        drawBackground(in: dirtyRect, context: context)
+        drawBackground(in: bounds, context: context)
     }
     
     func addLine() -> Int {
@@ -168,9 +169,13 @@ class GraphView: NSView {
                 return
         }
         
-        let startPoint = CGPoint(x: rect.size.height / 2, y: 0)
-        let endPoint = CGPoint(x: rect.size.height / 2, y: rect.size.width)
-        context.drawLinearGradient(gradient, start: startPoint, end: endPoint, options: [])
+        // 0.7.7 (FR-A10): The gradient ran from y = 0 to y = width, so in a graph taller than
+        // wide the top stayed white (and hid the white title). It now always covers the view;
+        // wide graphs look as before. It is drawn over the whole view, not the dirty rect, so
+        // a partial redraw cannot leave a seam.
+        let startPoint = CGPoint(x: rect.midX, y: 0)
+        let endPoint = CGPoint(x: rect.midX, y: max(rect.width, rect.height))
+        context.drawLinearGradient(gradient, start: startPoint, end: endPoint, options: [.drawsAfterEndLocation])
     }
     
     func addData(forline: Int, x: Double, y: Double){
@@ -191,8 +196,12 @@ class GraphView: NSView {
         line.pointsX = xs
         line.pointsY = ys
         
-        if cgvalue < dataMin || dataMin == 0 {
-            if lastMinGrid == 0 {
+        // 0.7.7 (FR-A10): The first sample sets the range. Zero used to mean "no data yet",
+        // so a series that sat at 0 (a stopped fan) added a new grid line on every sample.
+        let first = !hasRange
+        hasRange = true
+        if first || cgvalue < dataMin {
+            if first {
                 addGridLine(v: y)
                 lastMinGrid = CGFloat(y)
             } else {
@@ -206,8 +215,8 @@ class GraphView: NSView {
             dataMin = CGFloat(cgvalue)
         }
         
-        if cgvalue > dataMax || dataMax == 0 {
-            if lastMaxGrid == 0 {
+        if first || cgvalue > dataMax {
+            if first {
                 addGridLine(v: y)
                 lastMaxGrid = CGFloat(y)
             } else {
@@ -229,16 +238,49 @@ class GraphView: NSView {
         line.dataDiff = dataDiff
         
         line.scrollIndexBar = -1
-        if xs.count > 2 {
-            let ds = (line.frame.width) / (xs.last! - xs[1])
-            line.dataXScale = ds
-            line.xOffset = -xs[1] * ds
-        }
+        rescaleX(line)
         
         updateGridLine()
         setNeedsDisplay(bounds)
     }
     
+    private func rescaleX(_ line: GraphViewLineLayer) {
+        let xs = line.pointsX
+        guard xs.count > 2, xs.last! > xs[1] else { return }
+        let ds = line.frame.width / (xs.last! - xs[1])
+        line.dataXScale = ds
+        line.xOffset = -xs[1] * ds
+    }
+
+    private var laidOutSize = NSSize.zero
+
+    /// 0.7.7 (FR-A10): Follow size changes. The layers were sized once in setup(), so a graph
+    /// in a resizable layout kept drawing at its first size.
+    override func layout() {
+        super.layout()
+        guard layer != nil, bounds.size != laidOutSize, bounds.height > 0 else { return }
+        laidOutSize = bounds.size
+        viewTop = bounds.height * viewTopPercentage
+        viewBottom = bounds.height * viewBottomPercentage
+        viewHeight = viewTop - viewBottom
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for line in lines {
+            line.frame = bounds
+            line.viewBottom = viewBottom
+            line.viewHeight = viewHeight
+            rescaleX(line)
+        }
+        for grid in gridLines {
+            grid.frame = bounds
+            grid.viewBottom = viewBottom
+            grid.viewHeight = viewHeight
+        }
+        CATransaction.commit()
+        updateGridLine()
+        needsDisplay = true
+    }
+
     func updateGridLine() {
         if gridLines.count <= 0 {return}
         gridLines.first!.opacity = 1

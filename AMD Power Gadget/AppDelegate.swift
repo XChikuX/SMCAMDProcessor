@@ -23,24 +23,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.open(URL(string: "https://github.com/trulyspinach/SMCAMDProcessor")!)
     }
     
+    // 0.7.7 (FR-A10): Power Gadget and Power Tool are one window now.
     @IBAction func gadget(_ sender: Any) {
-        ViewController.launch()
-        
-    }
-    
-    @IBAction func tool(_ sender: Any) {
         PowerToolViewController.launch()
-    }
-    
-    static func launchGadget(){
-        ViewController.launch()
     }
     
     static func haveActiveWindows() -> Bool {
         if !UserDefaults.standard.bool(forKey: "statusbarenabled") {return true}
         
-        return ViewController.activeSelf != nil
-            || PowerToolViewController.activeSelf != nil
+        return PowerToolViewController.activeSelf != nil
             || SystemMonitorViewController.activeSelf != nil
             || AsusControlViewController.activeSelf != nil
     }
@@ -116,7 +107,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         
         
         if !sb {
-            ViewController.launch()
+            PowerToolViewController.launch()
         }
     
     }
@@ -152,7 +143,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     func applyAppearanceSwitch(translucency : Bool) {
         appearanceToggle.state = translucency ? .on : .off
-        ViewController.activeSelf?.toggleTranslucency(enabled: translucency)
         PowerToolViewController.activeSelf?.toggleTranslucency(enabled: translucency)
         
         UserDefaults.standard.set(translucency, forKey: "usetranslucency")

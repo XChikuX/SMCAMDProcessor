@@ -89,6 +89,8 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
     /// for approval in the driver's own dialog.
     private var lastHelperMessage: String?
     private var fanModes: FanModeController?
+    /// 0.7.7 (FR-A10): The live graphs (formerly the separate Power Gadget window).
+    private var graphs: MetricGraphGrid?
 
     private func privileged(_ command: String, _ value: Int, fallback: () -> kern_return_t) -> kern_return_t {
         switch PrivilegedHelper.send("\(command) \(value)") {
@@ -241,16 +243,51 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         }
         visit(view)
         if let outer = view.subviews.first(where: { $0 is NSBox }) { outer.autoresizingMask = [.width, .height] }
+        embedGraphs()
 
         window.styleMask.insert(.resizable)
         let height = window.contentRect(forFrameRect: window.frame).height
-        window.contentMinSize = NSSize(width: 612, height: height)
-        window.contentMaxSize = NSSize(width: 1800, height: height)
-        window.setContentSize(NSSize(width: 860, height: height))
+        // Controls (610) + graphs (2 x 220 + 12) + margins and the box border.
+        let minimum: CGFloat = graphs == nil ? 612 : 610 + 452 + 20 + 2
+        let available = (window.screen ?? NSScreen.main)?.visibleFrame.width ?? 1440
+        let width = max(minimum, min(graphs == nil ? 860 : 1300, available - 40))
+        window.contentMinSize = NSSize(width: minimum, height: height)
+        window.contentMaxSize = NSSize(width: 2400, height: height)
+        window.setContentSize(NSSize(width: width, height: height))
+        if graphs != nil { window.center() }
+    }
+
+    /// 0.7.7 (FR-A10): One window instead of two. The graphs of the old Power Gadget window
+    /// (plus a fan graph) sit to the right of the controls, inside the same box, and the two
+    /// share the extra width.
+    private func embedGraphs() {
+        guard graphs == nil, let content = boxView.contentView,
+              content.subviews.count == 1, let controls = content.subviews.first else { return }
+        let grid = MetricGraphGrid(frame: NSRect(x: 0, y: 0, width: 600, height: 600))
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(grid)
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        let evenSplit = controls.widthAnchor.constraint(equalTo: content.widthAnchor, multiplier: 0.5)
+        evenSplit.priority = .defaultLow
+        NSLayoutConstraint.activate([
+            controls.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            controls.topAnchor.constraint(equalTo: content.topAnchor),
+            controls.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            controls.widthAnchor.constraint(greaterThanOrEqualToConstant: 610),
+            evenSplit,
+            grid.leadingAnchor.constraint(equalTo: controls.trailingAnchor),
+            grid.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            grid.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            grid.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20)
+        ])
+        graphs = grid
+        grid.sample(metric: ProcessorModel.shared.getMetric(forced: true))
     }
 
     override func viewWillAppear() {
         view.window?.delegate = self
+        // Lay the window out before it shows, so it does not open narrow and then jump.
+        widenWindow()
         if timer == nil || !timer!.isValid{
             timer = Timer.scheduledTimer(withTimeInterval: updateTime, repeats: true, block: { (_) in
                 self.sampleCPUGraph()
@@ -258,11 +295,6 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
         }
     }
     
-    override func viewDidAppear() {
-        super.viewDidAppear()
-        widenWindow()
-    }
-
     override func viewWillDisappear() {
         timer?.invalidate()
     }
@@ -270,6 +302,8 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
 
     
     func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
         PowerToolViewController.activeSelf = nil
         AppDelegate.updateDockIcon()
     }
@@ -295,6 +329,7 @@ class PowerToolViewController: NSViewController, NSWindowDelegate {
             
             topLabel1.stringValue = String(format: NSLocalizedString("%.1f GHz", comment: "Maximum core frequency shown in the power tool"), freqMax * 0.001)
             topLabel2.stringValue = suffixNumber(number: NSNumber(value: instDelta))
+            graphs?.sample(metric: metric)
 
             sumCount = 0
             freqMax = 0

@@ -91,6 +91,7 @@ The same round added an "ASUS Controls" UI. It covers the battery charge limit a
 | FR-A5 | The P-state table is read once per second, not on every graph sample. |
 | FR-A6 | Polling timers are invalidated when their window closes. |
 | FR-A7 | P-state editor changes: <ul><li>keeps the raw MSR bits;</li><li>9-bit VID;</li><li>rejects values wider than a field;</li><li>validated import and export;</li><li>alerts for the driver's error codes.</li></ul> |
+| FR-A10 | One window: the Power Gadget graphs (Frequency, Temperature, Power, and a new Fan graph) sit in a 2 × 2 grid to the right of the Power Tool controls; the separate Gadget window (`ViewController.swift` and its storyboard scenes) is gone, and every menu opens the combined window. The fan graph reads F0Ac/F1Ac on AsusSMC, or the fastest Super I/O fan once SMC Fans has found the chip (it never starts the probe itself). `GraphView` now follows size changes, its background gradient covers views taller than wide, and a series at 0 (a stopped fan) no longer adds a grid line per sample. |
 | FR-H1 | The launch helper quits if the app is already running. |
 
 ### Build, CI, repository
@@ -204,7 +205,8 @@ These items came from the user's list after the first deploy. Most of them lande
 
 1. Run `./Scripts/build.sh --clean` with Xcode installed (the pbxproj gained the ASUS group and `main.swift`; `@NSApplicationMain` was removed).
 2. Deploy to the G14 with an EFI backup. Then check:
-   - after boot, Power Tool lists 3300, 2640 and 1600 MHz without enabling P1 by hand, and still does after sleep (FR-K13);
+   - the main window shows the controls and the four graphs side by side, resizes sideways, and the Fan graph follows the fans (FR-A10);
+   - after boot, the main window lists 3300, 2640 and 1600 MHz without enabling P1 by hand, and still does after sleep (FR-K13);
    - the P-state editor still applies edits;
    - an out-of-range VID or DfsId is rejected with an alert;
    - the privilege prompts appear for CPB, PPM, LPM and P-state changes.

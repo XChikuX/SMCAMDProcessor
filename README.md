@@ -20,6 +20,7 @@ This repository (XChikuX) builds on the [htmambo](https://github.com/htmambo/SMC
 
 - **P-states:** the boot-time P1 step (80% of P0) is now written on every CPU, so it no longer shows as disabled after boot. P-state edits are checked against the firmware's own table before anything is written.
 - **Privilege:** changing P-state, CPB, PPM or LPM, or probing the fan chip, now needs root, the `-amdpnopchk` boot argument, or your approval in a kernel dialog.
+- **One window:** Power Gadget and Power Tool are combined. The CPU controls sit next to live Frequency, Temperature, Power and Fan graphs.
 - **Stability:** many crash and bounds fixes across the kext, the user client, the SMC plugin and the app.
 - **Fan chips:** Nuvoton NCT6683/67xx and ITE IT87 control and restore now follow Linux hwmon and LibreHardwareMonitor.
 - **SMC keys:** `VC0C` is no longer published (it carried watts, not volts).

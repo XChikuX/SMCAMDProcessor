@@ -6,7 +6,7 @@ Fork (XChikuX, via htmambo) of [trulyspinach/SMCAMDProcessor](https://github.com
 
 - `AMDRyzenCPUPowerManagement/` — main kext (C/C++, kernel-side PM, MSR access, idle callback)
 - `SMCAMDProcessor/` — VirtualSMC plugin kext that publishes sensor keys (requires the main kext loaded first)
-- `AMD Power Gadget/` — SwiftUI/AppKit monitoring app (PState editor, fan control, graphs). Entry point is `main.swift` (no `@NSApplicationMain`); it also handles the elevated `--apg-asussmc-write` re-launch.
+- `AMD Power Gadget/` — SwiftUI/AppKit monitoring app (PState editor, fan control, graphs). One main window (`PowerToolViewController`, storyboard ID `AMDPowerTool`): CPU controls on the left, a `MetricGraphGrid` of Frequency/Temperature/Power/Fan graphs on the right (FR-A10; the old separate Gadget window is gone). Entry point is `main.swift` (no `@NSApplicationMain`); it also handles the elevated `--apg-asussmc-write` re-launch.
 - `AMD Power Gadget/ASUS/` — AsusSMC integration (separate kext, not in this repo): AppleSMC key access (`ASCL`, `F0Ac/F1Ac`, `FC0R-FC2R/FCST`, `FG0R-FG2R/FGST`) and the ASUS Controls window. Curve read keys are ordered Balanced, Silent, Turbo. Writes need root: they go through the root helper (`Privileged/PrivilegedHelper.swift`, installed once with an admin prompt, handles `ASMC`, `FAN`, `PSTATE`, `ENABLEPSTATE`, `PPM`, `LPM`), and fall back to an admin prompt per write. Core Performance Boost always uses a per-write admin prompt. Only the keys `ASCL`, `FCST` and `FGST` are whitelisted, and values are checked against the kext's own rules.
 - `APGLaunchHelper/` — login-item helper embedded in `AMD Power Gadget.app/Contents/Library/LoginItems/`
 - `MacKernelSDK/` — git submodule (Acidanthera)
