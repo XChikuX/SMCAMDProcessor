@@ -345,9 +345,14 @@ struct SpeedStepBar: View {
                                    : NSLocalizedString("Boost Off", comment: "Speed bar: Core Performance Boost is off"),
                   systemImage: model.cpbEnabled ? "bolt.fill" : "bolt.slash")
                 .font(.callout.weight(.semibold))
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(model.cpbEnabled ? Pastel.onAccent : Color.primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
+                .background {
+                    if model.cpbEnabled {
+                        Capsule().fill(Pastel.accent)
+                    }
+                }
                 .contentShape(.capsule)
         }
         .buttonStyle(.plain)
