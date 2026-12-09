@@ -16,6 +16,13 @@ This is my fork of [trulyspinach/SMCAMDProcessor](https://github.com/trulyspinac
 
 This repository (XChikuX) builds on the [htmambo](https://github.com/htmambo/SMCAMDProcessor) fork.
 
+## What's new in 0.7.7
+
+- **New look for macOS 26 Tahoe:** the app is rebuilt in SwiftUI with Liquid Glass controls and a calm theme with subtle pastel accents (neutral grey in dark mode, warm off-white in light mode). Use the toolbar's appearance menu to pick Light, Dark or System. The main window shows live core, frequency, temperature, power and fan graphs, with a floating speed bar (Auto, each speed step, Boost) and a settings sidebar. The P-State editor and ASUS Controls use the same style.
+- **Animated graphs:** the history graphs move as in earlier versions: they stretch across the card as the first samples arrive, glide as each new sample comes in, and spring to a new range. Core bars glide between readings. Readings are averaged over each second, so the lines are smoother.
+- **Lighter on the CPU:** the graphs are drawn directly instead of through Swift Charts, and the window updates once a second while hidden. In a test with simulated data, the window used about 5% of one core instead of a whole core.
+- **Requires macOS 26 or later** for the app. The kexts keep their old minimum versions.
+
 ## What's new in 0.7.6
 
 - **P-states:** the boot-time P1 step (80% of P0) is now written on every CPU, so it no longer shows as disabled after boot. P-state edits are checked against the firmware's own table before anything is written.

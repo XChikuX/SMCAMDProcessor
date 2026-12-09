@@ -16,12 +16,8 @@
 		B56162C72400EF770006A7D8 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B56162C62400EF770006A7D8 /* AppDelegate.swift */; };
 		B56162CB2400EF780006A7D8 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B56162CA2400EF780006A7D8 /* Assets.xcassets */; };
 		B56162CE2400EF780006A7D8 /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = B56162CC2400EF780006A7D8 /* Main.storyboard */; };
-		B561633524010C050006A7D8 /* GraphView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B561633424010C050006A7D8 /* GraphView.swift */; };
 		B56164A02470308C001806DC /* SystemMonitorViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B561649F2470308C001806DC /* SystemMonitorViewController.swift */; };
 		B564A5CA240B8256000FF929 /* LegacyIOUserClient.h in Headers */ = {isa = PBXBuildFile; fileRef = B564A5C9240B8256000FF929 /* LegacyIOUserClient.h */; };
-		B568E7362414D174007CEEC1 /* CPUSpeedShiftView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B568E7352414D174007CEEC1 /* CPUSpeedShiftView.swift */; };
-		B5735D3B24724B23002BA4DE /* GraphViewLineLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5735D3A24724B23002BA4DE /* GraphViewLineLayer.swift */; };
-		B5787763241105D3001AE704 /* CPUBarLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5787762241105D3001AE704 /* CPUBarLayer.swift */; };
 		B57C7E962424EFFF00C86B68 /* pmCPU.h in Headers */ = {isa = PBXBuildFile; fileRef = B57C7E942424EFFF00C86B68 /* pmCPU.h */; };
 		B57C7E972424EFFF00C86B68 /* cpu_topology.h in Headers */ = {isa = PBXBuildFile; fileRef = B57C7E952424EFFF00C86B68 /* cpu_topology.h */; };
 		B57D280723F66C8E002BC699 /* AMDRyzenCPUPowerManagement.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B57D280123F66C8E002BC699 /* AMDRyzenCPUPowerManagement.cpp */; };
@@ -36,7 +32,6 @@
 		B5920B9424FFBB9B006C6DFF /* pmRyzenSymbolTable.h in Sources */ = {isa = PBXBuildFile; fileRef = B5920B9324FFBB9B006C6DFF /* pmRyzenSymbolTable.h */; };
 		B595D3E42416701D00B704F7 /* SF-Pro-Rounded-Medium.otf in Resources */ = {isa = PBXBuildFile; fileRef = B595D3E32416700800B704F7 /* SF-Pro-Rounded-Medium.otf */; };
 		B595D3E52416702000B704F7 /* SF-Pro-Rounded-Semibold.otf in Resources */ = {isa = PBXBuildFile; fileRef = B595D3E22416700700B704F7 /* SF-Pro-Rounded-Semibold.otf */; };
-		B59762382472A1FE0074E0B5 /* GraphViewGridLineLayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B59762372472A1FE0074E0B5 /* GraphViewGridLineLayer.swift */; };
 		B5CA7D662AC2DE73005FEE73 /* libkmod.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B5CA7D652AC2DE73005FEE73 /* libkmod.a */; };
 		B5CA7D672AC306B3005FEE73 /* libkmod.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B5CA7D652AC2DE73005FEE73 /* libkmod.a */; };
 		B5CE1F7F26B4271800DBF70A /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5CE1F7E26B4271800DBF70A /* AppDelegate.swift */; };
@@ -44,17 +39,20 @@
 		B5CE1F8D26B42B1600DBF70A /* APGLaunchHelper.app in CopyFiles */ = {isa = PBXBuildFile; fileRef = B5CE1F7C26B4271800DBF70A /* APGLaunchHelper.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B5D20188241B85E800BBD06A /* kernel_resolver.h in Headers */ = {isa = PBXBuildFile; fileRef = B5D20186241B85E800BBD06A /* kernel_resolver.h */; };
 		B5D20189241B85E800BBD06A /* kernel_resolver.c in Sources */ = {isa = PBXBuildFile; fileRef = B5D20187241B85E800BBD06A /* kernel_resolver.c */; };
-		B5DB81D12417CB5E00741A38 /* PStateEditorViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5DB81D02417CB5E00741A38 /* PStateEditorViewController.swift */; };
 		B5DDAAC224714A1500A7572D /* ISSuperIOSMCFamily.hpp in Headers */ = {isa = PBXBuildFile; fileRef = B5DDAAC024714A1500A7572D /* ISSuperIOSMCFamily.hpp */; };
 		B5DF4AB5247156F200663498 /* ISSuperIONCT668X.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B5DF4AB3247156F200663498 /* ISSuperIONCT668X.cpp */; };
 		B5DF4AB6247156F200663498 /* ISSuperIONCT668X.hpp in Headers */ = {isa = PBXBuildFile; fileRef = B5DF4AB4247156F200663498 /* ISSuperIONCT668X.hpp */; };
-		B5F46D7F240E593D009F2961 /* CPUPowerStepView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F46D7E240E593D009F2961 /* CPUPowerStepView.swift */; };
 		B5F46D81240E6F19009F2961 /* ProcessorModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F46D80240E6F19009F2961 /* ProcessorModel.swift */; };
 		B5F46D83240E76D9009F2961 /* PowerToolViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */; };
 		CAC2E3C1E7C150CC8938D9BF /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8E3F8DD4329B9F28FC7140D /* main.swift */; };
 		2440739AB8D0917B6C38810D /* AsusSMC.swift in Sources */ = {isa = PBXBuildFile; fileRef = C197A6A4E441BBB18C910B39 /* AsusSMC.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F101 /* PowerToolModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F102 /* PowerToolModel.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F10B /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F10C /* Theme.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F103 /* PowerToolView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F104 /* PowerToolView.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F105 /* MetricCharts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F106 /* MetricCharts.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F107 /* PStateEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F108 /* PStateEditorView.swift */; };
+		A7C1D2E3F4A5B6C7D8E9F109 /* AsusControlsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F10A /* AsusControlsView.swift */; };
 		A7C1D2E3F4A5B6C7D8E9F005 /* FanModeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F006 /* FanModeController.swift */; };
-		A7C1D2E3F4A5B6C7D8E9F011 /* MetricGraphGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F012 /* MetricGraphGrid.swift */; };
 		A7C1D2E3F4A5B6C7D8E9F003 /* PrivilegedHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F004 /* PrivilegedHelper.swift */; };
 		A7C1D2E3F4A5B6C7D8E9F001 /* AsusFanPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7C1D2E3F4A5B6C7D8E9F002 /* AsusFanPolicy.swift */; };
 		E8F8BA58AC6C32B5EEE8C314 /* AsusControlViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */; };
@@ -88,12 +86,8 @@
 		B56162CD2400EF780006A7D8 /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		B56162CF2400EF780006A7D8 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B56162D02400EF780006A7D8 /* AMD_Power_Gadget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AMD_Power_Gadget.entitlements; sourceTree = "<group>"; };
-		B561633424010C050006A7D8 /* GraphView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GraphView.swift; sourceTree = "<group>"; };
 		B561649F2470308C001806DC /* SystemMonitorViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemMonitorViewController.swift; sourceTree = "<group>"; };
 		B564A5C9240B8256000FF929 /* LegacyIOUserClient.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = LegacyIOUserClient.h; sourceTree = "<group>"; };
-		B568E7352414D174007CEEC1 /* CPUSpeedShiftView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CPUSpeedShiftView.swift; sourceTree = "<group>"; };
-		B5735D3A24724B23002BA4DE /* GraphViewLineLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GraphViewLineLayer.swift; sourceTree = "<group>"; };
-		B5787762241105D3001AE704 /* CPUBarLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CPUBarLayer.swift; sourceTree = "<group>"; };
 		B57C7E942424EFFF00C86B68 /* pmCPU.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = pmCPU.h; sourceTree = "<group>"; };
 		B57C7E952424EFFF00C86B68 /* cpu_topology.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = cpu_topology.h; sourceTree = "<group>"; };
 		B57D27F423F66AE7002BC699 /* AMDRyzenCPUPowerManagement.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AMDRyzenCPUPowerManagement.kext; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -112,7 +106,6 @@
 		B5920B9324FFBB9B006C6DFF /* pmRyzenSymbolTable.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = pmRyzenSymbolTable.h; sourceTree = "<group>"; };
 		B595D3E22416700700B704F7 /* SF-Pro-Rounded-Semibold.otf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "SF-Pro-Rounded-Semibold.otf"; sourceTree = "<group>"; };
 		B595D3E32416700800B704F7 /* SF-Pro-Rounded-Medium.otf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "SF-Pro-Rounded-Medium.otf"; sourceTree = "<group>"; };
-		B59762372472A1FE0074E0B5 /* GraphViewGridLineLayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GraphViewGridLineLayer.swift; sourceTree = "<group>"; };
 		B5CA7D652AC2DE73005FEE73 /* libkmod.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libkmod.a; path = MacKernelSDK/Library/universal/libkmod.a; sourceTree = "<group>"; };
 		B5CE1F7C26B4271800DBF70A /* APGLaunchHelper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = APGLaunchHelper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B5CE1F7E26B4271800DBF70A /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
@@ -121,17 +114,20 @@
 		B5CE1F8A26B4294000DBF70A /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		B5D20186241B85E800BBD06A /* kernel_resolver.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = kernel_resolver.h; sourceTree = "<group>"; };
 		B5D20187241B85E800BBD06A /* kernel_resolver.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = kernel_resolver.c; sourceTree = "<group>"; };
-		B5DB81D02417CB5E00741A38 /* PStateEditorViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PStateEditorViewController.swift; sourceTree = "<group>"; };
 		B5DDAAC024714A1500A7572D /* ISSuperIOSMCFamily.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = ISSuperIOSMCFamily.hpp; sourceTree = "<group>"; };
 		B5DF4AB3247156F200663498 /* ISSuperIONCT668X.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = ISSuperIONCT668X.cpp; sourceTree = "<group>"; };
 		B5DF4AB4247156F200663498 /* ISSuperIONCT668X.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = ISSuperIONCT668X.hpp; sourceTree = "<group>"; };
-		B5F46D7E240E593D009F2961 /* CPUPowerStepView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CPUPowerStepView.swift; sourceTree = "<group>"; };
 		B5F46D80240E6F19009F2961 /* ProcessorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessorModel.swift; sourceTree = "<group>"; };
 		B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerToolViewController.swift; sourceTree = "<group>"; };
 		C8E3F8DD4329B9F28FC7140D /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		C197A6A4E441BBB18C910B39 /* AsusSMC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusSMC.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F102 /* PowerToolModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerToolModel.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F10C /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F104 /* PowerToolView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerToolView.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F106 /* MetricCharts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetricCharts.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F108 /* PStateEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PStateEditorView.swift; sourceTree = "<group>"; };
+		A7C1D2E3F4A5B6C7D8E9F10A /* AsusControlsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusControlsView.swift; sourceTree = "<group>"; };
 		A7C1D2E3F4A5B6C7D8E9F006 /* FanModeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FanModeController.swift; sourceTree = "<group>"; };
-		A7C1D2E3F4A5B6C7D8E9F012 /* MetricGraphGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetricGraphGrid.swift; sourceTree = "<group>"; };
 		A7C1D2E3F4A5B6C7D8E9F004 /* PrivilegedHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivilegedHelper.swift; sourceTree = "<group>"; };
 		A7C1D2E3F4A5B6C7D8E9F002 /* AsusFanPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusFanPolicy.swift; sourceTree = "<group>"; };
 		CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsusControlViewController.swift; sourceTree = "<group>"; };
@@ -194,7 +190,6 @@
 		B56162C52400EF770006A7D8 /* AMD Power Gadget */ = {
 			isa = PBXGroup;
 			children = (
-				B5735D3924724AC9002BA4DE /* GraphView */,
 				B595D3E124166F6000B704F7 /* Resources */,
 				C8E3F8DD4329B9F28FC7140D /* main.swift */,
 				B5F46D80240E6F19009F2961 /* ProcessorModel.swift */,
@@ -221,26 +216,16 @@
 			path = "System Monitor";
 			sourceTree = "<group>";
 		};
-		B5735D3924724AC9002BA4DE /* GraphView */ = {
-			isa = PBXGroup;
-			children = (
-				B561633424010C050006A7D8 /* GraphView.swift */,
-				B5735D3A24724B23002BA4DE /* GraphViewLineLayer.swift */,
-				B59762372472A1FE0074E0B5 /* GraphViewGridLineLayer.swift */,
-			);
-			path = GraphView;
-			sourceTree = "<group>";
-		};
 		B5787764241105DE001AE704 /* Power Tool */ = {
 			isa = PBXGroup;
 			children = (
-				B5787762241105D3001AE704 /* CPUBarLayer.swift */,
-				B568E7352414D174007CEEC1 /* CPUSpeedShiftView.swift */,
-				B5F46D7E240E593D009F2961 /* CPUPowerStepView.swift */,
 				B5F46D82240E76D9009F2961 /* PowerToolViewController.swift */,
 				A7C1D2E3F4A5B6C7D8E9F006 /* FanModeController.swift */,
-				A7C1D2E3F4A5B6C7D8E9F012 /* MetricGraphGrid.swift */,
-				B5DB81D02417CB5E00741A38 /* PStateEditorViewController.swift */,
+				A7C1D2E3F4A5B6C7D8E9F108 /* PStateEditorView.swift */,
+				A7C1D2E3F4A5B6C7D8E9F106 /* MetricCharts.swift */,
+				A7C1D2E3F4A5B6C7D8E9F104 /* PowerToolView.swift */,
+				A7C1D2E3F4A5B6C7D8E9F102 /* PowerToolModel.swift */,
+				A7C1D2E3F4A5B6C7D8E9F10C /* Theme.swift */,
 			);
 			path = "Power Tool";
 			sourceTree = "<group>";
@@ -378,6 +363,7 @@
 			children = (
 				C197A6A4E441BBB18C910B39 /* AsusSMC.swift */,
 				CE72C32AB5273C66F017E12F /* AsusControlViewController.swift */,
+				A7C1D2E3F4A5B6C7D8E9F10A /* AsusControlsView.swift */,
 				A7C1D2E3F4A5B6C7D8E9F002 /* AsusFanPolicy.swift */,
 			);
 			path = ASUS;
@@ -583,25 +569,23 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B5735D3B24724B23002BA4DE /* GraphViewLineLayer.swift in Sources */,
 				B5F46D83240E76D9009F2961 /* PowerToolViewController.swift in Sources */,
-				B5787763241105D3001AE704 /* CPUBarLayer.swift in Sources */,
-				B5F46D7F240E593D009F2961 /* CPUPowerStepView.swift in Sources */,
 				B56164A02470308C001806DC /* SystemMonitorViewController.swift in Sources */,
 				B51BE99F26B2CBB4002BEE3C /* StatusbarController.swift in Sources */,
-				B568E7362414D174007CEEC1 /* CPUSpeedShiftView.swift in Sources */,
 				B56162C72400EF770006A7D8 /* AppDelegate.swift in Sources */,
 				B5F46D81240E6F19009F2961 /* ProcessorModel.swift in Sources */,
 				CAC2E3C1E7C150CC8938D9BF /* main.swift in Sources */,
 				2440739AB8D0917B6C38810D /* AsusSMC.swift in Sources */,
 				A7C1D2E3F4A5B6C7D8E9F005 /* FanModeController.swift in Sources */,
-				A7C1D2E3F4A5B6C7D8E9F011 /* MetricGraphGrid.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F109 /* AsusControlsView.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F107 /* PStateEditorView.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F105 /* MetricCharts.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F103 /* PowerToolView.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F101 /* PowerToolModel.swift in Sources */,
+				A7C1D2E3F4A5B6C7D8E9F10B /* Theme.swift in Sources */,
 				A7C1D2E3F4A5B6C7D8E9F003 /* PrivilegedHelper.swift in Sources */,
 				A7C1D2E3F4A5B6C7D8E9F001 /* AsusFanPolicy.swift in Sources */,
 				E8F8BA58AC6C32B5EEE8C314 /* AsusControlViewController.swift in Sources */,
-				B5DB81D12417CB5E00741A38 /* PStateEditorViewController.swift in Sources */,
-				B561633524010C050006A7D8 /* GraphView.swift in Sources */,
-				B59762382472A1FE0074E0B5 /* GraphViewGridLineLayer.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -718,7 +702,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 11.3;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.7.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "wtf.spinach.AMD-Power-Gadget";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -742,7 +726,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 11.3;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.7.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "wtf.spinach.AMD-Power-Gadget";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -976,7 +960,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 11.3;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				PRODUCT_BUNDLE_IDENTIFIER = wtf.spinach.APGLaunchHelper;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -999,7 +983,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 11.3;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				PRODUCT_BUNDLE_IDENTIFIER = wtf.spinach.APGLaunchHelper;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OPTIMIZATION_LEVEL = "-O";

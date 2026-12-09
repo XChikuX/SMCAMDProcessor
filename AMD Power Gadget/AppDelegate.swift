@@ -14,7 +14,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     var mbController: StatusbarController?
     
-    @IBOutlet weak var appearanceToggle: NSMenuItem!
     @IBOutlet weak var statusbarToggle: NSMenuItem!
     @IBOutlet weak var startAtLoginToggle: NSMenuItem!
     
@@ -38,10 +37,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     static func updateDockIcon() {
         NSApplication.shared.setActivationPolicy(haveActiveWindows() ? .regular : .accessory)
-    }
-    
-    @IBAction func changeAppearance(_ sender: Any) {
-        applyAppearanceSwitch(translucency: appearanceToggle.state == .off)
     }
     
     @IBAction func toggleStatusBar(_ sender: Any) {
@@ -85,16 +80,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         
+        // 0.7.7 (FR-A12): "usetranslucency" is gone with the "Use Aqua Translucent" menu item;
+        // the SwiftUI windows use the pastel theme, in the appearance chosen in the main window
+        // (System, Light or Dark; Theme.swift).
         let keyDefaults = [
-            "usetranslucency" : false,
             "statusbarenabled": true,
             "startAtLogin": false,
             "startAtLoginAsked": false
         ]
         
         UserDefaults.standard.register(defaults: keyDefaults)
+        AppAppearance.applyStored()
         
-        let useTran = UserDefaults.standard.bool(forKey: "usetranslucency")
         let sb = UserDefaults.standard.bool(forKey: "statusbarenabled")
         let sl = UserDefaults.standard.bool(forKey: "startAtLogin")
         
@@ -104,7 +101,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         } else { applyStartAtLogin(enabled: sl) }
         
         applyStatusBarSwitch(enabled: sb)
-        applyAppearanceSwitch(translucency: useTran)
         addAsusMenuItem()
         
         
@@ -141,13 +137,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessorModel.isInitialized {
             ProcessorModel.shared.closeDriver()
         }
-    }
-    
-    func applyAppearanceSwitch(translucency : Bool) {
-        appearanceToggle.state = translucency ? .on : .off
-        PowerToolViewController.activeSelf?.toggleTranslucency(enabled: translucency)
-        
-        UserDefaults.standard.set(translucency, forKey: "usetranslucency")
     }
     
     func applyStatusBarSwitch(enabled: Bool) {

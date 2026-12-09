@@ -122,6 +122,15 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
     
     override func viewWillAppear() {
         view.window?.delegate = self
+        // 0.7.7 (FR-A12): Follows the app's appearance (the scene was forced dark) and uses
+        // the main window's backdrop, with a transparent title bar of the same colour.
+        if let window = view.window {
+            window.titlebarAppearsTransparent = true
+            window.backgroundColor = Pastel.windowBackdropNS
+        }
+        tableView.usesAlternatingRowBackgroundColors = false
+        tableView.backgroundColor = Pastel.surfaceNS
+        tableView.enclosingScrollView?.drawsBackground = false
     }
     
     func updateFanRPMs() {
