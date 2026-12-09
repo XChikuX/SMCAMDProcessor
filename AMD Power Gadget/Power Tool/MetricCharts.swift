@@ -380,7 +380,7 @@ private struct HistoryGrid: View, Equatable {
         Canvas { context, size in
             let plot = historyPlotRect(size)
             guard hasData else {
-                context.draw(context.resolve(ChartScale.label(NSLocalizedString("Waiting for data", comment: "Graph placeholder before the first sample"))),
+                context.draw(context.resolve(ChartScale.label(NSLocalizedString("Waiting…", comment: "Graph placeholder before the first sample"))),
                              at: CGPoint(x: plot.midX, y: plot.midY), anchor: .center)
                 return
             }

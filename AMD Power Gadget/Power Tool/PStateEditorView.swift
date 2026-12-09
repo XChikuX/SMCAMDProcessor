@@ -150,36 +150,22 @@ final class PStateEditorModel {
         let err = ProcessorModel.shared.setPState(def: rowValues())
         if err == Int(kIOReturnNotPrivileged) {
             alert = Alert(title: NSLocalizedString("Unable to Set PStateDef", comment: "Alert title shown when applying P-State settings fails"),
-                          message: NSLocalizedString("""
-            Action was denied as current user does not have enough privilege,
-            or was canceled by current user.
-
-
-            Run AMD Power Gadget as root user or disable privilege check with boot-arg '-amdpnopchk'
-
-            Otherwise, click 'Once' in the warning message to allow this change.
-            """, comment: "Alert message shown when applying P-State settings fails"))
+                          message: NSLocalizedString("Permission denied or canceled. Run as root, disable the privilege check, or click “Once” when prompted.", comment: "Alert message shown when applying P-State settings fails"))
         } else if err == Int(kIOReturnBadArgument) {
             // 0.7.6 (FR-A7): The driver validates the table before writing anything.
             alert = Alert(title: NSLocalizedString("PStateDef Was Rejected", comment: "Alert title shown when the driver refuses a P-State table"),
                           message: NSLocalizedString("""
-            The driver refused this table and wrote nothing. Each enabled P-State must use a valid \
-            divisor (CpuDfsId 08-1A, or an even value up to 3E) and a CpuVid inside the range the \
-            firmware's own P-States use. The system log has the exact reason.
+            The driver rejected this table. Check the P-State values and try again.
             """, comment: "Alert message shown when the driver refuses a P-State table"))
         } else if err == Int(kIOReturnNotReady) {
             alert = Alert(title: NSLocalizedString("Unable to Set PStateDef", comment: "Alert title shown when applying P-State settings fails"),
-                          message: NSLocalizedString("The driver has not finished reading the firmware P-State table yet. Try again in a few seconds.", comment: "Alert message shown when the firmware P-State table is not available yet"))
+                          message: NSLocalizedString("The P-State table is not ready. Try again shortly.", comment: "Alert message shown when the firmware P-State table is not available yet"))
         } else if err != 0 {
             // The driver attempted the write but the readback verification failed — not an
             // authorization problem.
             alert = Alert(title: NSLocalizedString("PStateDef Was Not Verified", comment: "Alert title shown when the driver could not read the P-State table back after writing it"),
                           message: NSLocalizedString("""
-            The driver wrote the P-State table, but reading it back did not match the requested values,
-            so the write is reported as failed. The cached table was left unchanged; the CPU may now
-            hold a partially applied table.
-
-            Re-apply the settings, or reboot to return to the firmware defaults.
+            The write could not be verified. Re-apply the settings or reboot.
             """, comment: "Alert message shown when P-State write verification fails"))
         } else {
             loadFromDriver()
@@ -203,7 +189,7 @@ final class PStateEditorModel {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard let list = NSArray(contentsOf: url) as? [NSNumber], list.count == 8 else {
             alert = Alert(title: NSLocalizedString("Invalid P-State File", comment: "Alert title shown when an imported P-State file cannot be used"),
-                          message: NSLocalizedString("The file must contain exactly 8 P-State definitions saved by this application.", comment: "Alert message shown when an imported P-State file cannot be used"))
+                          message: NSLocalizedString("The file must contain 8 P-State definitions from this app.", comment: "Alert message shown when an imported P-State file cannot be used"))
             return
         }
         rows = list.enumerated().map { Self.row(id: $0.offset, value: $0.element.uint64Value) }
@@ -223,7 +209,7 @@ final class PStateEditorModel {
     }
 
     private func alertInvalidInput(_ field: Field) {
-        var message = NSLocalizedString("Please type in numbers in hexadecimal.", comment: "Alert message shown when a non-hexadecimal value is entered")
+        var message = NSLocalizedString("Enter a hexadecimal value.", comment: "Alert message shown when a non-hexadecimal value is entered")
         message += " " + String(format: NSLocalizedString("The largest value for %@ is %X.", comment: "Alert detail with the largest value a P-State field accepts"), field.rawValue, field.maximum)
         alert = Alert(title: NSLocalizedString("Invalid Input", comment: "Alert title shown when a non-hexadecimal value is entered"), message: message)
     }
@@ -241,7 +227,7 @@ struct PStateEditorView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(NSLocalizedString("P-State Editor", comment: "Title of the P-State editor"))
                     .font(.title2.weight(.semibold))
-                Text(NSLocalizedString("Values are hexadecimal. Speed = 200 × CpuFid ÷ CpuDfsId MHz. Scale sets a step's speed relative to P0. Nothing is written until you click Apply.", comment: "P-State editor explanation"))
+                Text(NSLocalizedString("Hex values. Scale sets speed relative to P0. Changes apply only when you click Apply.", comment: "P-State editor explanation"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -319,7 +305,7 @@ struct PStateEditorView: View {
             Button(NSLocalizedString("Close without saving", comment: "Button title to close the window discarding changes"), role: .destructive) { dismiss() }
             Button(NSLocalizedString("Cancel", comment: "Button title to cancel closing the window"), role: .cancel) {}
         } message: {
-            Text(NSLocalizedString("Click apply to save changes before closing this window.", comment: "Alert message shown when closing the P-State editor with unsaved changes"))
+            Text(NSLocalizedString("Apply changes before closing?", comment: "Alert message shown when closing the P-State editor with unsaved changes"))
         }
     }
 

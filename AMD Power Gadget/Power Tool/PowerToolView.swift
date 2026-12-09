@@ -89,16 +89,16 @@ struct PowerToolView: View {
         } message: { alert in
             Text(alert.message)
         }
-        .alert(NSLocalizedString("To enable motherboard display:", comment: "Title of the help alert for showing motherboard information"),
+        .alert(NSLocalizedString("Show motherboard info", comment: "Title of the help alert for showing motherboard information"),
                isPresented: $showsBoardHelp) {
             Button(NSLocalizedString("Done", comment: "Button title to close the alert"), role: .cancel) {}
         } message: {
             Text(NSLocalizedString("""
             Open your OpenCore config file,
 
-            Go to Misc -> Security -> ExposeSensitiveData,
+            Set Misc → Security → ExposeSensitiveData to 0x08,
 
-            Set the value to 0x08 to expose board information.
+            then save the config.
             """, comment: "Instructions for exposing motherboard information in OpenCore"))
         }
     }
@@ -113,14 +113,14 @@ struct PowerToolView: View {
             } label: {
                 Label(NSLocalizedString("P-State Editor", comment: "Toolbar button opening the P-State editor"), systemImage: "slider.horizontal.3")
             }
-            .help(NSLocalizedString("Edit the P-State definitions", comment: "Tooltip of the P-State editor button"))
+            .help(NSLocalizedString("Edit P-State definitions", comment: "Tooltip of the P-State editor button"))
 
             Button {
                 PowerToolView.openFanControls()
             } label: {
                 Label(NSLocalizedString("Fan Controls", comment: "Toolbar button opening the fan control window"), systemImage: "fan")
             }
-            .help(NSLocalizedString("Open the fan control window", comment: "Tooltip of the button that opens the fan control window"))
+            .help(NSLocalizedString("Open fan controls", comment: "Tooltip of the button that opens the fan control window"))
         }
         ToolbarSpacer(.fixed)
         ToolbarItem(placement: .primaryAction) {
@@ -133,7 +133,7 @@ struct PowerToolView: View {
             } label: {
                 Label(NSLocalizedString("Settings", comment: "Toolbar button showing or hiding the settings inspector"), systemImage: "sidebar.trailing")
             }
-            .help(NSLocalizedString("Show or hide the settings", comment: "Tooltip of the inspector toggle"))
+            .help(NSLocalizedString("Toggle settings", comment: "Tooltip of the inspector toggle"))
         }
     }
 
@@ -159,7 +159,7 @@ struct CoresCard: View {
         MetricCard(title: NSLocalizedString("Cores", comment: "Title of the per-core activity card"),
                    symbol: "cpu",
                    tint: Pastel.peach,
-                   detail: String(format: NSLocalizedString("Peak %.1f GHz  ·  %@ instructions/s", comment: "Core card summary: highest core frequency in the last second, instructions retired per second"),
+                   detail: String(format: NSLocalizedString("Peak %.1f GHz · %@ inst/s", comment: "Core card summary: highest core frequency in the last second, instructions retired per second"),
                                   model.peakFrequency * 0.001, PowerToolModel.suffixNumber(model.instructionsPerSecond))) {
             CoreActivityView(cores: model.cores, steps: model.steps)
             ChartLegend(items: [(NSLocalizedString("Effective Frequency", comment: "Core chart legend: measured core frequency"), Pastel.sky),
@@ -177,7 +177,7 @@ struct FrequencyCard: View {
                    symbol: "speedometer",
                    tint: Pastel.coral,
                    value: model.maxFrequency.map { String(format: NSLocalizedString("%.2f GHz", comment: "Frequency reading"), $0 * 0.001) } ?? "–",
-                   detail: model.meanFrequency.map { String(format: NSLocalizedString("Average %.2f GHz", comment: "Average core frequency"), $0 * 0.001) } ?? "") {
+                   detail: model.meanFrequency.map { String(format: NSLocalizedString("Avg %.2f GHz", comment: "Average core frequency"), $0 * 0.001) } ?? "") {
             HistoryChart(series: history, colors: [Pastel.coral, Pastel.apricot],
                          title: NSLocalizedString("Frequency", comment: "Title of the frequency graph"),
                          minimumSpan: 400,
@@ -352,7 +352,7 @@ struct SpeedStepBar: View {
         }
         .buttonStyle(.plain)
         .glassEffect(model.cpbEnabled ? .regular.tint(Pastel.peach.opacity(0.8)).interactive() : .regular.interactive(), in: .capsule)
-        .help(NSLocalizedString("Core Performance Boost. Changing it asks for the administrator password.", comment: "Tooltip of the boost button"))
+        .help(NSLocalizedString("Toggle Core Performance Boost. Admin access required.", comment: "Tooltip of the boost button"))
         .accessibilityLabel(NSLocalizedString("Core Performance Boost", comment: "Accessibility label of the boost button"))
         .accessibilityValue(model.cpbEnabled ? NSLocalizedString("On", comment: "Toggle state") : NSLocalizedString("Off", comment: "Toggle state"))
     }
@@ -375,7 +375,7 @@ struct PowerInspector: View {
             } header: {
                 Text(NSLocalizedString("Speed", comment: "Inspector section"))
             } footer: {
-                Text(NSLocalizedString("Pick a fixed speed step in the bar at the bottom of the window. Low Power State is available while the speed is automatic.", comment: "Inspector footer for the speed section"))
+                Text(NSLocalizedString("Choose a fixed step below, or enable Low Power State with Auto.", comment: "Inspector footer for the speed section"))
             }
 
             Section {
@@ -388,13 +388,13 @@ struct PowerInspector: View {
             } header: {
                 Text(NSLocalizedString("Core Performance Boost", comment: "Inspector section"))
             } footer: {
-                Text(NSLocalizedString("Changing boost asks for the administrator password each time.", comment: "Inspector footer for boost"))
+                Text(NSLocalizedString("Each change requires admin access.", comment: "Inspector footer for boost"))
             }
 
             Section {
                 if model.fanProfileAvailable {
                     LabeledContent(NSLocalizedString("Profile", comment: "Setting: fan profile"), value: model.fanProfileTitle)
-                    Button(NSLocalizedString("Apply Profile Again", comment: "Button re-applying the fan profile")) {
+                    Button(NSLocalizedString("Reapply Profile", comment: "Button re-applying the fan profile")) {
                         model.reapplyFanProfile()
                     }
                     .disabled(model.fanProfileLocked)
@@ -408,7 +408,7 @@ struct PowerInspector: View {
                 Text(NSLocalizedString("Fans", comment: "Inspector section"))
             } footer: {
                 if model.fanProfileAvailable {
-                    Text(NSLocalizedString("The fan profile follows the CPU: the fastest step uses Turbo, the middle step Balanced, the slowest Silent, automatic speed Auto, and boost locks Turbo. The curves come from AsusSMC unchanged.", comment: "Inspector footer for the fan profile"))
+                    Text(NSLocalizedString("Fan profile follows CPU speed. Boost uses Turbo; Auto uses the automatic profile.", comment: "Inspector footer for the fan profile"))
                 }
             }
 
@@ -426,7 +426,7 @@ struct PowerInspector: View {
                     }
                 }
                 if !model.boardValid {
-                    Button(NSLocalizedString("Fix 'Unknown' Motherboard Display…", comment: "Button explaining how to expose board information")) {
+                    Button(NSLocalizedString("Fix Motherboard Display…", comment: "Button explaining how to expose board information")) {
                         showsBoardHelp = true
                     }
                     .tint(Pastel.link)

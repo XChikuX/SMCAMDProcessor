@@ -113,7 +113,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func askStartup() {
         let alert = NSAlert()
         alert.messageText = NSLocalizedString("Startup at login?", comment: "Title of the alert asking whether to start the app at login")
-        alert.informativeText = NSLocalizedString("Do you want AMD Power Gadget to start in menu bar at login? \n\n This will only be asked once. You can change this setting later under Appearance menu.", comment: "Message of the alert asking whether to start the app at login")
+        alert.informativeText = NSLocalizedString("Start AMD Power Gadget at login? You can change this in Appearance.", comment: "Message of the alert asking whether to start the app at login")
         alert.alertStyle = .critical
         alert.addButton(withTitle: NSLocalizedString("Yes", comment: "Button title to enable starting the app at login"))
         alert.addButton(withTitle: NSLocalizedString("No", comment: "Button title to decline starting the app at login"))

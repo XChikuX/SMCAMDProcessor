@@ -78,12 +78,12 @@ final class AsusControlsModel {
     private func showChargeLimit(_ value: UInt8?) {
         if let value, AsusSMC.allowedChargeLimits.contains(value) {
             chargeLimit = value
-            chargeStatus = String(format: NSLocalizedString("Limit AsusSMC has set since boot: %d %%.", comment: "Charge limit status"), Int(value))
+            chargeStatus = String(format: NSLocalizedString("Boot limit: %d %%.", comment: "Charge limit status"), Int(value))
         } else {
             chargeLimit = nil
             chargeStatus = value == nil
-                ? NSLocalizedString("The charge limit could not be read.", comment: "Charge limit status")
-                : NSLocalizedString("Not changed since boot: the firmware keeps the last limit it was given.", comment: "Charge limit status")
+                ? NSLocalizedString("Charge limit unavailable.", comment: "Charge limit status")
+                : NSLocalizedString("Unchanged since boot.", comment: "Charge limit status")
         }
     }
 
@@ -115,14 +115,14 @@ final class AsusControlsModel {
             setEditor(start)
             loadError = nil
         } else {
-            loadError = NSLocalizedString("The firmware curves could not be read.", comment: "Fan curve error")
+            loadError = NSLocalizedString("Fan curves unavailable.", comment: "Fan curve error")
         }
     }
 
     private func showCurveStatus() {
         curveStatus = lastWritten == nil
-            ? NSLocalizedString("No custom curve was written since boot: the fan follows the firmware curve of the active mode.", comment: "Fan curve status")
-            : NSLocalizedString("A custom curve was written since boot (Load: Last Written shows it). It stays active until the fan mode changes.", comment: "Fan curve status")
+            ? NSLocalizedString("Using the firmware curve.", comment: "Fan curve status")
+            : NSLocalizedString("Custom curve active until the fan mode changes.", comment: "Fan curve status")
     }
 
     private func setEditor(_ curve: AsusFanCurve) {
@@ -176,18 +176,18 @@ final class AsusControlsModel {
         let outcome = asus.setFanCurve(curve, for: fan)
         lastWritten = asus.readLastWrittenCurve(fan)
         if case .ok = outcome, lastWritten != curve {
-            report(.failed(NSLocalizedString("The curve was sent, but AsusSMC does not report it as the last written curve.", comment: "Fan curve error after a write that did not stick")))
+            report(.failed(NSLocalizedString("The curve was sent but not confirmed.", comment: "Fan curve error after a write that did not stick")))
             return
         }
         if case .ok = outcome {
-            curveStatus = String(format: NSLocalizedString("Custom %@ curve sent to the EC. It stays active until the fan mode changes.", comment: "Fan curve status after a successful write"), fan.name)
+            curveStatus = String(format: NSLocalizedString("Custom %@ curve applied until the fan mode changes.", comment: "Fan curve status after a successful write"), fan.name)
         }
         report(outcome)
     }
 
     private func report(_ outcome: AsusSMC.Outcome) {
         if case .failed(let message) = outcome {
-            alert = Alert(title: NSLocalizedString("The Change Was Not Applied", comment: "Alert title shown when an ASUS setting change fails"),
+            alert = Alert(title: NSLocalizedString("Change Failed", comment: "Alert title shown when an ASUS setting change fails"),
                           message: message)
         }
     }
@@ -218,7 +218,7 @@ struct AsusControlsView: View {
         .tint(Pastel.accent)
         .frame(minWidth: 600, minHeight: 420)
         .navigationTitle(NSLocalizedString("ASUS Controls", comment: "Title of the ASUS charge limit and fan curve window"))
-        .navigationSubtitle(model.asus.description)
+        .navigationSubtitle(NSLocalizedString("Fan and battery controls", comment: "ASUS window subtitle"))
         .alert(model.alert?.title ?? "",
                isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } }),
                presenting: model.alert) { _ in
@@ -243,14 +243,14 @@ struct AsusControlsView: View {
                 Text(model.chargeStatus)
                     .foregroundStyle(.secondary)
             } else {
-                Text(NSLocalizedString("The charge-limit key (ASCL) is not available. It needs AsusSMC with the wmifix2 patch or newer, and firmware that exposes the battery charge-limit device.", comment: "Shown when the ASUS charge limit is not available"))
+                Text(NSLocalizedString("Charge limit is unavailable.", comment: "Shown when the ASUS charge limit is not available"))
                     .foregroundStyle(.secondary)
             }
         } header: {
             Text(NSLocalizedString("Battery Charge Limit", comment: "ASUS window section title"))
         } footer: {
             if model.asus.hasChargeLimit {
-                Text(NSLocalizedString("The firmware cannot report the limit it holds. The selection shows the last limit AsusSMC set since boot (AsusSMC 1.4.4 and newer count the boot argument and the battery toggle too; older versions only count this window); with none, the firmware keeps the last limit it was given (for example from Windows). The boot argument asussmccharge=60, 80 or 100 (no leading dash) sets it at every boot.", comment: "Explanation of the ASUS charge limit"))
+                Text(NSLocalizedString("The firmware does not report its current limit. The value shown is the last one set by this app or at boot.", comment: "Explanation of the ASUS charge limit"))
             }
         }
     }
@@ -304,15 +304,15 @@ struct AsusControlsView: View {
             } else {
                 let isFanCurveBuild = (model.asus.patchLevel ?? 0) >= 3
                 Text(isFanCurveBuild
-                     ? NSLocalizedString("AsusSMC did not find the firmware fan-curve interface at boot, so no fan-curve keys are registered.", comment: "Shown when AsusSMC has fan-curve support but the firmware probe failed")
-                     : String(format: NSLocalizedString("Fan-curve control needs AsusSMC 1.4.3 (wmifix3) or newer. Loaded: %@.", comment: "Shown when the loaded AsusSMC has no fan-curve keys"), model.asus.description))
+                     ? NSLocalizedString("Fan-curve controls are unavailable on this system.", comment: "Shown when AsusSMC has fan-curve support but the firmware probe failed")
+                     : NSLocalizedString("Fan-curve controls are unavailable.", comment: "Shown when the loaded AsusSMC has no fan-curve keys"))
                     .foregroundStyle(.secondary)
             }
         } header: {
             Text(NSLocalizedString("Fan Curve", comment: "ASUS window section title"))
         } footer: {
             if model.asus.hasFanCurve {
-                Text(NSLocalizedString("Fan duty is percent of full speed, not rpm. A custom curve replaces the firmware curve until the fan mode changes (Fn+F5 or Armoury Crate): the EC then goes back to that mode's own curve, so apply the custom curve again after a mode change. The Balanced, Silent and Turbo curves are the firmware's and are never changed. AsusSMC refuses a curve that decreases, or whose hottest point is above 100 °C or runs the fan under 60 %.", comment: "Explanation of the ASUS fan curve"))
+                Text(NSLocalizedString("Fan output is a percentage. Custom curves reset when the fan mode changes. Curves must rise and stay at or below 100 °C.", comment: "Explanation of the ASUS fan curve"))
             }
         }
     }
@@ -417,14 +417,14 @@ private struct AsusLiveSection: View {
     var body: some View {
         Section {
             if model.cpuTemperature == nil && model.fanSpeeds.isEmpty {
-                Text(NSLocalizedString("Fan speeds are not available.", comment: "ASUS live reading: no fan keys"))
+                Text(NSLocalizedString("No fan data.", comment: "ASUS live reading: no fan keys"))
                     .foregroundStyle(.secondary)
             }
             if let temperature = model.cpuTemperature {
                 LabeledContent {
                     Text(String(format: NSLocalizedString("%.0f °C", comment: "ASUS live reading: temperature value"), temperature)).monospacedDigit()
                 } label: {
-                    Label(NSLocalizedString("CPU Temperature", comment: "ASUS live reading label"), systemImage: "thermometer.medium")
+                    Label(NSLocalizedString("CPU Temp", comment: "ASUS live reading label"), systemImage: "thermometer.medium")
                 }
             }
             ForEach(model.fanSpeeds, id: \.0) { fan, rpm in
@@ -437,7 +437,7 @@ private struct AsusLiveSection: View {
         } header: {
             Text(NSLocalizedString("Live", comment: "ASUS window section title"))
         } footer: {
-            Text(NSLocalizedString("Changes go to the laptop's embedded controller through the AMD Power Gadget helper, which asks for an administrator password once when it is set up.", comment: "ASUS window explanation of how changes are written"))
+            Text(NSLocalizedString("Changes use the laptop controller. Admin access is requested once.", comment: "ASUS window explanation of how changes are written"))
         }
     }
 }
