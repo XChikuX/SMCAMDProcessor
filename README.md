@@ -35,7 +35,8 @@ This repository (XChikuX) builds on the [htmambo](https://github.com/htmambo/SMC
 - **ASUS laptops:** with [AsusSMC](https://github.com/hieplpvip/AsusSMC) loaded, the app adds **ASUS Controls**:
   - live fan speeds;
   - battery charge limit (60 / 80 / 100%);
-  - custom CPU and GPU fan curves (needs AsusSMC 1.4.3-wmifix3).
+  - custom CPU and GPU fan curves (needs AsusSMC 1.4.3-wmifix3);
+  - GPU Mode: Ultimate / Hybrid / Eco tiles. The MUX is shown read-only (it is set in Windows), and Eco switches the discrete GPU off (needs AsusSMC 1.4.7-wmifix7; refused while the panel is on the dGPU).
 
   Changes ask for an administrator password. A custom curve lasts until the fan mode changes (Fn+F5).
 

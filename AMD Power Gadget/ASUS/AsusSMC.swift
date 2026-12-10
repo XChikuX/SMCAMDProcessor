@@ -20,6 +20,17 @@
 //    FG0R / FG1R / FG2R / FGST  the same for the GPU fan (WMI device 0x00110025).
 //          Each fan's four curve keys exist only when the kext's boot probe of that fan's
 //          curve succeeded. Patch "wmifix3" (AsusSMC 1.4.3) and newer.
+//    GMUX  ui8, read  the GPU MUX at boot: 1 = dGPU (Armoury Crate "Ultimate", the panel on
+//          the dGPU), 0 = hybrid (the panel on the iGPU), 2 = the firmware did not answer,
+//          3 = the read failed. Only with the boot argument asussmcgmux=1. AsusSMC 1.4.6.
+//    GPUS  8 bytes, read  the dGPU switch: flags, stage, result, detail, sequence, MUX byte,
+//          state byte, reserved (see AsusGpuStatus). Never calls the firmware. AsusSMC 1.4.7.
+//    GPUC  ui8, write (root only)  0 = switch the dGPU off, 1 = on, 2 = run the guards of "off"
+//          without switching (this reads the MUX). The switch runs on the kext's own thread and
+//          reports through GPUS. The kext refuses "off" unless the MUX is hybrid and no graphics
+//          driver is attached to the dGPU. AsusSMC 1.4.7.
+//          There is no MUX write: hybrid would put the internal panel on the iGPU, which has no
+//          macOS driver, and only Windows can switch it back.
 //  The kext refuses a curve that is empty, decreases in either row, or whose hottest point is
 //  above 100 C or under 60 %. Reads work for any user. AppleSMC refuses writes from processes
 //  that are not root (kIOReturnNotPrivileged), so writes go through AsusSMCPrivilegedWrite.
@@ -223,6 +234,96 @@ final class AppleSMCConnection {
     }
 }
 
+/// 0.7.7 (FR-AS10): The GPU MUX and the dGPU power switch of AsusSMC 1.4.7 (the GPUS key), as
+/// the kext's AsusSMCGpuStatus and its asusgpu tool define them.
+struct AsusGpuStatus: Equatable {
+    enum Mux: Equatable {
+        case discrete       // the panel is on the dGPU (Armoury Crate "Ultimate")
+        case hybrid         // the panel is on the iGPU
+        case noAnswer       // the firmware did not answer
+        case notRead        // not read since boot
+    }
+
+    enum Request: UInt8 {
+        case off = 0
+        case on = 1
+        case check = 2
+    }
+
+    let flags: UInt8
+    let stage: UInt8
+    let result: UInt8
+    let detail: UInt8
+    let sequence: UInt8
+    let muxByte: UInt8
+
+    init?(bytes: [UInt8]) {
+        guard bytes.count == 8 else { return nil }
+        flags = bytes[0]; stage = bytes[1]; result = bytes[2]
+        detail = bytes[3]; sequence = bytes[4]; muxByte = bytes[5]
+    }
+
+    var isFirmwareOff: Bool { flags & 0x01 != 0 }
+    var isBusy: Bool { flags & 0x02 != 0 }
+    var isBranchPresent: Bool { flags & 0x04 != 0 }
+    var isDriverAttached: Bool { flags & 0x08 != 0 }
+    /// The GPU's ACPI node was not found: the dGPU is off or hidden.
+    var isNodeMissing: Bool { flags & 0x80 != 0 }
+
+    var mux: Mux {
+        if flags & 0x10 != 0 { return .hybrid }
+        if flags & 0x20 != 0 { return .discrete }
+        if flags & 0x40 != 0 { return .noAnswer }
+        return muxByte == 0xFF ? .notRead : .noAnswer
+    }
+
+    /// "Off" can be asked for: the kext's guards still decide. Known refusals are not offered.
+    var canSwitchOff: Bool { !isBusy && !isFirmwareOff && mux != .discrete && !isDriverAttached && !isNodeMissing }
+    /// "On" also repairs a dGPU the firmware reports on whose PCI devices are missing.
+    var canSwitchOn: Bool { !isBusy && (isFirmwareOff || !isBranchPresent) }
+
+    var stageText: String {
+        switch stage {
+        case 1: return NSLocalizedString("Checking", comment: "dGPU switch stage")
+        case 2: return NSLocalizedString("Detaching the GPU", comment: "dGPU switch stage")
+        case 3: return NSLocalizedString("Waiting for the firmware", comment: "dGPU switch stage")
+        case 4: return NSLocalizedString("Finding the GPU again", comment: "dGPU switch stage")
+        case 5: return NSLocalizedString("Verifying", comment: "dGPU switch stage")
+        default: return NSLocalizedString("Working", comment: "dGPU switch stage")
+        }
+    }
+
+    /// The last request's outcome, nil when there was none since boot.
+    var resultText: String? {
+        let detailText: String? = {
+            switch detail {
+            case 1: return NSLocalizedString("the panel is on the dGPU (Ultimate)", comment: "dGPU switch detail")
+            case 2: return NSLocalizedString("the MUX did not answer", comment: "dGPU switch detail")
+            case 3: return NSLocalizedString("a graphics driver is using the dGPU", comment: "dGPU switch detail")
+            case 4: return NSLocalizedString("the dGPU is already in that state", comment: "dGPU switch detail")
+            case 5: return NSLocalizedString("the GPU's ACPI node was not found", comment: "dGPU switch detail")
+            case 6: return NSLocalizedString("devices stayed attached after the eject", comment: "dGPU switch detail")
+            case 7: return NSLocalizedString("the firmware gave up waiting; nothing was switched", comment: "dGPU switch detail")
+            case 8: return NSLocalizedString("the firmware could not bring the GPU back", comment: "dGPU switch detail")
+            case 9: return NSLocalizedString("a firmware call failed", comment: "dGPU switch detail")
+            case 10: return NSLocalizedString("the GPU did not reappear after the rescan", comment: "dGPU switch detail")
+            case 11: return NSLocalizedString("the firmware state does not match the request", comment: "dGPU switch detail")
+            case 12: return NSLocalizedString("the kext could not start its worker", comment: "dGPU switch detail")
+            default: return nil
+            }
+        }()
+        let head: String
+        switch result {
+        case 0: return nil
+        case 1: head = NSLocalizedString("Done", comment: "dGPU switch result")
+        case 2: head = NSLocalizedString("Refused", comment: "dGPU switch result")
+        case 3: head = NSLocalizedString("The firmware did not switch", comment: "dGPU switch result")
+        default: head = NSLocalizedString("Failed", comment: "dGPU switch result")
+        }
+        return detailText.map { head + ": " + $0 } ?? head
+    }
+}
+
 /// Detection of AsusSMC and access to its keys.
 final class AsusSMC {
     static let shared = AsusSMC()
@@ -230,6 +331,9 @@ final class AsusSMC {
     static let keyChargeLimit = "ASCL"
     static let keyCPUTemperature = "TC0C"   // published by SMCAMDProcessor (this project)
     static let allowedChargeLimits: [UInt8] = [60, 80, 100]
+    static let keyGpuMux = "GMUX"
+    static let keyGpuStatus = "GPUS"
+    static let keyGpuControl = "GPUC"
 
     private(set) var isLoaded = false
     private(set) var version: String?
@@ -238,6 +342,10 @@ final class AsusSMC {
     /// Fans whose curve keys exist (the kext's boot probe of that fan succeeded).
     private(set) var curveFans: [AsusFan] = []
     var hasFanCurve: Bool { !curveFans.isEmpty }
+    /// 0.7.7 (FR-AS10): the dGPU switch (GPUS/GPUC, AsusSMC 1.4.7).
+    private(set) var hasGpuSwitch = false
+    /// The boot-time MUX read (GMUX, AsusSMC 1.4.6 with asussmcgmux=1).
+    private(set) var hasMuxKey = false
 
     private init() {
         refresh()
@@ -261,6 +369,8 @@ final class AsusSMC {
         curveFans = AsusFan.allCases.filter { fan in
             smc?.keySize(fan.modeCurveKeys[0]) == 16 && smc?.keySize(fan.curveWriteKey) == 16
         }
+        hasGpuSwitch = smc?.keySize(Self.keyGpuStatus) == 8
+        hasMuxKey = smc?.keySize(Self.keyGpuMux) == 1
     }
 
     var description: String {
@@ -337,6 +447,36 @@ final class AsusSMC {
         return readings
     }
 
+    /// 0.7.7 (FR-AS10): The dGPU switch state. Cheap: GPUS never calls the firmware.
+    func readGpuStatus() -> AsusGpuStatus? {
+        guard hasGpuSwitch, let bytes = AppleSMCConnection()?.read(Self.keyGpuStatus) else { return nil }
+        return AsusGpuStatus(bytes: bytes)
+    }
+
+    /// The MUX as read at boot (GMUX), nil without the key.
+    func readMuxKey() -> AsusGpuStatus.Mux? {
+        guard hasMuxKey, let value = AppleSMCConnection()?.read(Self.keyGpuMux)?.first else { return nil }
+        switch value {
+        case 0: return .hybrid
+        case 1: return .discrete
+        default: return .noAnswer
+        }
+    }
+
+    /// Starts a dGPU request. It runs on the kext's thread; GPUS reports progress and the result.
+    func requestGpu(_ request: AsusGpuStatus.Request) -> Outcome {
+        guard hasGpuSwitch else {
+            return .failed(NSLocalizedString("This AsusSMC has no dGPU switch.", comment: "AsusSMC write error"))
+        }
+        let prompt: String
+        switch request {
+        case .off: prompt = NSLocalizedString("AMD Power Gadget wants to switch the discrete GPU off.", comment: "Administrator prompt for the dGPU switch")
+        case .on: prompt = NSLocalizedString("AMD Power Gadget wants to switch the discrete GPU on.", comment: "Administrator prompt for the dGPU switch")
+        case .check: prompt = NSLocalizedString("AMD Power Gadget wants to check whether the discrete GPU can be switched off.", comment: "Administrator prompt for the dGPU check")
+        }
+        return write(key: Self.keyGpuControl, data: [request.rawValue], prompt: prompt)
+    }
+
     enum Outcome {
         case ok
         case cancelled
@@ -390,8 +530,8 @@ final class AsusSMC {
 /// 0.7.6 (FR-AS2): Writes that need root. The app re-runs its own executable through the
 /// standard administrator prompt (AppleScript "do shell script ... with administrator
 /// privileges"); main.swift sends that copy here before any UI starts. The elevated path
-/// accepts only the AsusSMC write keys (ASCL, FCST, FGST) and only values the kext itself
-/// would accept.
+/// accepts only the AsusSMC write keys (ASCL, FCST, FGST, and GPUC since 0.7.7 FR-AS10) and
+/// only values the kext itself would accept.
 enum AsusSMCPrivilegedWrite {
     static let flag = "--apg-asussmc-write"
 
@@ -422,10 +562,21 @@ enum AsusSMCPrivilegedWrite {
             guard data.count == 16, let curve = AsusFanCurve(bytes: data), curve.validationError == nil else {
                 return (2, "invalid fan curve")
             }
+        case AsusSMC.keyGpuControl:
+            // 0.7.7 (FR-AS10): 0 off, 1 on, 2 check; one request at a time.
+            guard data.count == 1, AsusGpuStatus.Request(rawValue: data[0]) != nil else {
+                return (2, "dGPU request must be 0, 1 or 2")
+            }
         default:
             return (2, "unsupported key")
         }
         guard let smc = AppleSMCConnection() else { return (1, "cannot open the SMC") }
+        if key == AsusSMC.keyGpuControl {
+            guard let status = smc.read(AsusSMC.keyGpuStatus).flatMap(AsusGpuStatus.init(bytes:)) else {
+                return (1, "no dGPU switch (AsusSMC 1.4.7 is not loaded)")
+            }
+            if status.isBusy { return (1, "another dGPU request is running") }
+        }
         switch smc.write(key, data) {
         case .ok:
             break
@@ -436,8 +587,10 @@ enum AsusSMCPrivilegedWrite {
         case .failed(let code):
             return (1, String(format: "SMC write failed (0x%08X)", UInt32(bitPattern: code)))
         }
-        // Every allowed key reads back what was written last.
-        guard smc.read(key) == data else { return (1, "the value did not stick") }
+        // The other keys read back what was written last; GPUC is a command, reported in GPUS.
+        if key != AsusSMC.keyGpuControl {
+            guard smc.read(key) == data else { return (1, "the value did not stick") }
+        }
         return (0, "")
     }
 

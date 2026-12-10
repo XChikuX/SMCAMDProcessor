@@ -13,7 +13,8 @@
 //  the app asks for the password for that one each time.
 //
 //    PING
-//    ASMC <KEY> <hex>      AsusSMC write; KEY is ASCL, FCST or FGST and the value is validated
+//    ASMC <KEY> <hex>      AsusSMC write; KEY is ASCL, FCST, FGST or GPUC (the dGPU switch)
+//                          and the value is validated
 //    FAN <profile>         apply a fan profile (auto, silent, balanced, turbo) and keep it
 //    PSTATE <0-7>          select a P-state
 //    ENABLEPSTATE <0-7>    set the enable bit of a P-state the firmware left disabled
@@ -42,7 +43,8 @@ enum PrivilegedHelper {
     static let flag = "--apg-helper"
     /// 1: helpers from before versioning (PING answered "OK pong").
     /// 2: AsusSMC's curves are written unchanged, without the app's tail (FR-AS9).
-    static let protocolVersion = 2
+    /// 3: ASMC accepts GPUC, the dGPU switch of AsusSMC 1.4.7 (FR-AS10).
+    static let protocolVersion = 3
 
     enum Reply {
         case ok(String)
