@@ -83,13 +83,16 @@ final class PowerToolModel {
     private(set) var peakFrequency: Float = 0          // MHz, highest core over the last second
     private(set) var instructionsPerSecond: UInt64 = 0
     private(set) var temperature: Double?
+    /// 0.7.7 (FR-A13): The discrete GPU's temperature, from its driver; nil without one.
+    private(set) var gpuTemperature: Double?
     private(set) var power: Double?
     private(set) var meanFrequency: Double?
     private(set) var maxFrequency: Double?
 
     private(set) var frequencyHistory = [Series(id: "max", name: NSLocalizedString("Max", comment: "Frequency series: fastest core")),
                                          Series(id: "avg", name: NSLocalizedString("Average", comment: "Frequency series: mean of all cores"))]
-    private(set) var temperatureHistory = Series(id: "temp", name: NSLocalizedString("Temperature", comment: "Title of the temperature graph"))
+    /// CPU, then GPU when the GPU driver reports a temperature.
+    private(set) var temperatureHistory = [Series(id: "temp", name: NSLocalizedString("CPU", comment: "Temperature series: processor"))]
     private(set) var powerHistory = Series(id: "power", name: NSLocalizedString("Power", comment: "Title of the power graph"))
     private(set) var fanHistory: [Series] = []
     private(set) var fanSummary = " "
@@ -156,6 +159,10 @@ final class PowerToolModel {
             if fans.isEmpty { fanSummary = NSLocalizedString("No fan sensor", comment: "Fan graph label when no fan speed can be read") }
         case .superIO:
             fanHistory = [Series(id: "fan", name: NSLocalizedString("Fastest fan", comment: "Fan series: fastest Super I/O fan"))]
+        }
+
+        if Self.readGPUTemperature() != nil {
+            temperatureHistory.append(Series(id: "gpuTemp", name: NSLocalizedString("GPU", comment: "Temperature series: discrete GPU")))
         }
 
         buildSystemInfo()
@@ -281,14 +288,44 @@ final class PowerToolModel {
             if maxFrequency != fastest { maxFrequency = fastest }
             append(&frequencyHistory[0], fastest, time)
             append(&frequencyHistory[1], mean, time)
-            append(&temperatureHistory, celsius, time)
+            append(&temperatureHistory[0], celsius, time)
             if w.powerSamples > 0 {
                 let watts = w.power / Double(w.powerSamples)
                 if power != watts { power = watts }
                 append(&powerHistory, watts, time)
             }
         }
+        sampleGPU(time: time)
         sampleFans(time: time)
+    }
+
+    // MARK: - GPU temperature
+
+    /// 0.7.7 (FR-A13): Once a second. The reading disappears while the dGPU is off (Eco).
+    private func sampleGPU(time: Double) {
+        guard temperatureHistory.count > 1 else { return }
+        let celsius = Self.readGPUTemperature()
+        if gpuTemperature != celsius { gpuTemperature = celsius }
+        if let celsius { append(&temperatureHistory[1], celsius, time) }
+    }
+
+    /// The GPU temperature the graphics driver publishes in IORegistry (an IOAccelerator's
+    /// "PerformanceStatistics", key "Temperature(C)"), the hottest one when there are several.
+    /// No root and no firmware call, so it is cheap; nil when no driver reports one.
+    static func readGPUTemperature() -> Double? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var hottest: Double?
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard let stats = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?
+                    .takeRetainedValue() as? [String: Any],
+                  let value = (stats["Temperature(C)"] as? NSNumber)?.doubleValue,
+                  value > 0, value < 150 else { continue }
+            hottest = max(hottest ?? value, value)
+        }
+        return hottest
     }
 
     private func append(_ series: inout Series, _ value: Double, _ time: Double) {

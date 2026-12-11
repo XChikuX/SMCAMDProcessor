@@ -194,11 +194,18 @@ struct TemperatureCard: View {
         MetricCard(title: NSLocalizedString("Temperature", comment: "Title of the temperature graph"),
                    symbol: "thermometer.medium",
                    tint: Pastel.rose,
-                   value: model.temperature.map { String(format: NSLocalizedString("%.1f °C", comment: "Temperature reading"), $0) } ?? "–") {
-            HistoryChart(series: [model.temperatureHistory], colors: [Pastel.rose],
+                   value: model.temperature.map { String(format: NSLocalizedString("%.1f °C", comment: "Temperature reading"), $0) } ?? "–",
+                   detail: model.gpuTemperature.map { String(format: NSLocalizedString("GPU %.0f °C", comment: "GPU temperature reading"), $0) } ?? "") {
+            // 0.7.7 (FR-A13): CPU, and the GPU when its driver reports a temperature.
+            let history = model.temperatureHistory
+            let colors = [Pastel.rose, Pastel.sky]
+            HistoryChart(series: history, colors: colors,
                          title: NSLocalizedString("Temperature", comment: "Title of the temperature graph"),
                          minimumSpan: 6,
                          format: { String(format: "%.0f°", $0) })
+            if history.count > 1 {
+                ChartLegend(items: zip(history, colors).map { ($0.name, $1) })
+            }
         }
     }
 }
