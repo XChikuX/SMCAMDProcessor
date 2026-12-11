@@ -89,6 +89,9 @@ final class PowerToolModel {
     /// The graphics processors macOS shows, found at launch (integrated first).
     private(set) var gpus: [GPU] = []
     private(set) var power: Double?
+    /// 0.7.7 (FR-A15): Each GPU's power from its driver, in the order of `gpus`; empty when no
+    /// driver reports one.
+    private(set) var gpuPowers: [GPUReading] = []
     private(set) var meanFrequency: Double?
     private(set) var maxFrequency: Double?
 
@@ -96,7 +99,8 @@ final class PowerToolModel {
                                          Series(id: "avg", name: NSLocalizedString("Average", comment: "Frequency series: mean of all cores"))]
     /// CPU, then GPU when the GPU driver reports a temperature.
     private(set) var temperatureHistory = [Series(id: "temp", name: NSLocalizedString("CPU", comment: "Temperature series: processor"))]
-    private(set) var powerHistory = Series(id: "power", name: NSLocalizedString("Power", comment: "Title of the power graph"))
+    /// CPU package power, then each GPU whose driver reports its power (FR-A15).
+    private(set) var powerHistory = [Series(id: "power", name: NSLocalizedString("CPU", comment: "Power series: processor"))]
     private(set) var fanHistory: [Series] = []
     private(set) var fanSummary = " "
 
@@ -164,11 +168,10 @@ final class PowerToolModel {
             fanHistory = [Series(id: "fan", name: NSLocalizedString("Fastest fan", comment: "Fan series: fastest Super I/O fan"))]
         }
 
-        // 0.7.7 (FR-A14): One temperature line per GPU whose driver reports one.
+        // 0.7.7 (FR-A14, FR-A15): One temperature line and one power line per GPU whose driver
+        // reports them.
         gpus = GPU.findAll()
-        for gpu in gpus where gpu.readTemperature() != nil {
-            temperatureHistory.append(Series(id: "gpu\(gpu.id)", name: gpu.label))
-        }
+        for gpu in gpus { addGPULines(gpu) }
 
         buildSystemInfo()
         updatePStates()
@@ -297,7 +300,7 @@ final class PowerToolModel {
             if w.powerSamples > 0 {
                 let watts = w.power / Double(w.powerSamples)
                 if power != watts { power = watts }
-                append(&powerHistory, watts, time)
+                append(&powerHistory[0], watts, time)
             }
         }
         sampleGPU(time: time)
@@ -314,15 +317,39 @@ final class PowerToolModel {
             gpuScanCountdown = Self.gpuScanSeconds
             rescanGPUs()
         }
-        guard temperatureHistory.count > 1 else { return }
-        var readings: [GPUReading] = []
-        for index in 1..<temperatureHistory.count {
-            let id = temperatureHistory[index].id
-            guard let gpu = gpus.first(where: { "gpu\($0.id)" == id }), let celsius = gpu.readTemperature() else { continue }
-            readings.append(GPUReading(label: gpu.label, celsius: celsius))
-            append(&temperatureHistory[index], celsius, time)
+        guard temperatureHistory.count > 1 || powerHistory.count > 1 else { return }
+        // One IORegistry lookup per GPU gives both readings.
+        var temperatures: [GPUReading] = []
+        var powers: [GPUReading] = []
+        for gpu in gpus {
+            let stats = gpu.readStats()
+            if let celsius = stats.temperature, let index = temperatureHistory.firstIndex(where: { $0.id == "gpu\(gpu.id)" }) {
+                temperatures.append(GPUReading(label: gpu.label, value: celsius))
+                append(&temperatureHistory[index], celsius, time)
+            }
+            if let watts = stats.power, let index = powerHistory.firstIndex(where: { $0.id == "gpuPower\(gpu.id)" }) {
+                powers.append(GPUReading(label: gpu.label, value: watts))
+                append(&powerHistory[index], watts, time)
+            }
         }
-        if gpuTemperatures != readings { gpuTemperatures = readings }
+        if gpuTemperatures != temperatures { gpuTemperatures = temperatures }
+        if gpuPowers != powers { gpuPowers = powers }
+    }
+
+    /// Adds a GPU's temperature and power lines (each only when its driver reports that value),
+    /// or relabels the lines it already has.
+    private func addGPULines(_ gpu: GPU) {
+        let stats = gpu.readStats()
+        if let index = temperatureHistory.firstIndex(where: { $0.id == "gpu\(gpu.id)" }) {
+            if temperatureHistory[index].name != gpu.label { temperatureHistory[index].name = gpu.label }
+        } else if stats.temperature != nil {
+            temperatureHistory.append(Series(id: "gpu\(gpu.id)", name: gpu.label))
+        }
+        if let index = powerHistory.firstIndex(where: { $0.id == "gpuPower\(gpu.id)" }) {
+            if powerHistory[index].name != gpu.label { powerHistory[index].name = gpu.label }
+        } else if stats.power != nil {
+            powerHistory.append(Series(id: "gpuPower\(gpu.id)", name: gpu.label))
+        }
     }
 
     /// 0.7.7 (FR-A14): GPUs come and go while the app runs: the dGPU is switched off and on
@@ -337,13 +364,7 @@ final class PowerToolModel {
         let found = GPU.findAll()
         guard found != gpus else { return }
         gpus = found
-        for gpu in found {
-            if let index = temperatureHistory.firstIndex(where: { $0.id == "gpu\(gpu.id)" }) {
-                if temperatureHistory[index].name != gpu.label { temperatureHistory[index].name = gpu.label }
-            } else if gpu.readTemperature() != nil {
-                temperatureHistory.append(Series(id: "gpu\(gpu.id)", name: gpu.label))
-            }
-        }
+        for gpu in found { addGPULines(gpu) }
         buildSystemInfo()
     }
 
@@ -636,10 +657,11 @@ final class PowerToolModel {
 
 // MARK: - Graphics processors
 
-/// 0.7.7 (FR-A14): A GPU's temperature at one moment, for the Temperature card.
+/// 0.7.7 (FR-A14, FR-A15): A GPU's temperature (°C) or power (W) at one moment, for the
+/// Temperature and Power cards.
 struct GPUReading: Equatable {
     let label: String
-    let celsius: Double
+    let value: Double
 }
 
 /// 0.7.7 (FR-A14): A graphics processor macOS shows: a PCI display device (class 03h). Read from
@@ -693,21 +715,27 @@ struct GPU: Equatable, Identifiable {
         return found
     }
 
-    /// The temperature its driver publishes ("PerformanceStatistics", "Temperature(C)"), nil
-    /// without a driver or reading.
-    func readTemperature() -> Double? {
-        guard let matching = IORegistryEntryIDMatching(id) else { return nil }
+    /// What its driver publishes in "PerformanceStatistics": the temperature ("Temperature(C)")
+    /// and, 0.7.7 (FR-A15), the power ("Total Power(W)"). Each is nil without a driver or a
+    /// plausible reading. One lookup for both, so the card readings come from the same moment.
+    func readStats() -> (temperature: Double?, power: Double?) {
+        guard let matching = IORegistryEntryIDMatching(id) else { return (nil, nil) }
         let device = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-        guard device != 0 else { return nil }
+        guard device != 0 else { return (nil, nil) }
         defer { IOObjectRelease(device) }
-        guard let accelerator = Self.accelerator(below: device) else { return nil }
+        guard let accelerator = Self.accelerator(below: device) else { return (nil, nil) }
         defer { IOObjectRelease(accelerator) }
         guard let stats = IORegistryEntryCreateCFProperty(accelerator, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?
-                .takeRetainedValue() as? [String: Any],
-              let value = (stats["Temperature(C)"] as? NSNumber)?.doubleValue,
-              value > 0, value < 150 else { return nil }
-        return value
+                .takeRetainedValue() as? [String: Any] else { return (nil, nil) }
+        let temperature = (stats["Temperature(C)"] as? NSNumber)?.doubleValue
+        // A watt reading of 0 is a real idle value on some GPUs, so it is kept; only negative or
+        // absurd ones are dropped.
+        let power = (stats["Total Power(W)"] as? NSNumber)?.doubleValue
+        return (temperature.flatMap { $0 > 0 && $0 < 150 ? $0 : nil },
+                power.flatMap { $0 >= 0 && $0 < 1000 ? $0 : nil })
     }
+
+    func readTemperature() -> Double? { readStats().temperature }
 
     /// The first IOAccelerator below a PCI device (retained; the caller releases it).
     private static func accelerator(below device: io_registry_entry_t) -> io_registry_entry_t? {

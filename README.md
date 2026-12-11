@@ -32,7 +32,7 @@ This repository (XChikuX) builds on the [htmambo](https://github.com/htmambo/SMC
 - **Fan chips:** Nuvoton NCT6683/67xx and ITE IT87 control and restore now follow Linux hwmon and LibreHardwareMonitor.
 - **SMC keys:** `VC0C` is no longer published (it carried watts, not volts).
 - **Privacy:** the app no longer sends your system configuration or chip ID to a remote server.
-- **GPU temperature:** the Temperature card shows the discrete GPU next to the CPU, read from the graphics driver.
+- **GPU temperature and power:** the Temperature and Power cards show each GPU next to the CPU, read from the graphics driver.
 - **ASUS laptops:** with [AsusSMC](https://github.com/hieplpvip/AsusSMC) loaded, the app adds **ASUS Controls**:
   - live fan speeds;
   - battery charge limit (60 / 80 / 100%);

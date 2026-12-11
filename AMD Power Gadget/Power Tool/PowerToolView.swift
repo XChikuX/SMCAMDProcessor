@@ -195,7 +195,7 @@ struct TemperatureCard: View {
                    symbol: "thermometer.medium",
                    tint: Pastel.rose,
                    value: model.temperature.map { String(format: NSLocalizedString("%.1f °C", comment: "Temperature reading"), $0) } ?? "–",
-                   detail: model.gpuTemperatures.map { String(format: NSLocalizedString("%@ %.0f °C", comment: "GPU temperature reading: label and value"), $0.label, $0.celsius) }
+                   detail: model.gpuTemperatures.map { String(format: NSLocalizedString("%@ %.0f °C", comment: "GPU temperature reading: label and value"), $0.label, $0.value) }
                                                 .joined(separator: "  ·  ")) {
             // 0.7.7 (FR-A13, FR-A14): CPU, and each GPU whose driver reports a temperature.
             let history = model.temperatureHistory
@@ -218,11 +218,19 @@ struct PowerCard: View {
         MetricCard(title: NSLocalizedString("Power", comment: "Title of the power graph"),
                    symbol: "bolt",
                    tint: Pastel.lavender,
-                   value: model.power.map { String(format: NSLocalizedString("%.1f W", comment: "Power consumption reading"), $0) } ?? "–") {
-            HistoryChart(series: [model.powerHistory], colors: [Pastel.lavender],
+                   value: model.power.map { String(format: NSLocalizedString("%.1f W", comment: "Power consumption reading"), $0) } ?? "–",
+                   detail: model.gpuPowers.map { String(format: NSLocalizedString("%@ %.0f W", comment: "GPU power reading: label and value"), $0.label, $0.value) }
+                                          .joined(separator: "  ·  ")) {
+            // 0.7.7 (FR-A15): CPU package power, and each GPU whose driver reports its power.
+            let history = model.powerHistory
+            let colors = [Pastel.lavender, Pastel.sky, Pastel.mint, Pastel.peach]
+            HistoryChart(series: history, colors: colors,
                          title: NSLocalizedString("Power", comment: "Title of the power graph"),
                          minimumSpan: 4,
                          format: { String(format: "%.0f W", $0) })
+            if history.count > 1 {
+                ChartLegend(items: zip(history, colors).map { ($0.name, $1) })
+            }
         }
     }
 }
