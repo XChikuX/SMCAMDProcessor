@@ -12,7 +12,7 @@
 //    samples stretch across the whole width and close up as the history fills; until there
 //    are three samples they sit at the left edge with the line running flat to the right. The
 //    x axis glides to each new sample over a second, so the newest point slides in from the
-//    right, and the y range springs to a new range (damping 7, as before).
+//    right, and the y range eases to a new range (0.9 s, no overshoot).
 //  - Cores: the bars glide to each new reading over half a second; the stripes stay put and
 //    the top stripe is cut where the bar ends, so the height moves smoothly.
 //
@@ -24,7 +24,7 @@
 //  whole render at the display's full rate: about 12 ms of CPU per frame here.)
 //  The still parts (grid labels, core numbers, speed-step rules, wells) are Equatable layers
 //  that redraw only when they change, and the y axis snaps to whole grid steps, so it stays
-//  put while the data moves inside it and springs only when the data crosses a grid line.
+//  put while the data moves inside it and eases only when the data crosses a grid line.
 //  With Reduce Motion the graphs jump to each new value instead.
 //
 //  Colours come from the dynamic pastel palette (Theme.swift), so the graphs follow light,
@@ -96,23 +96,27 @@ enum ChartScale {
 
 // MARK: - Motion
 
-/// Numbers moving to a target, readable at any moment: linear over a fixed time, or the
-/// original's spring (mass 1, stiffness 100, damping 7), which keeps its speed when the
-/// target changes. The graphs draw their own frames from it on the shared `ChartClock`,
-/// instead of SwiftUI animating them at the display's full rate.
+/// Numbers moving to a target, readable at any moment: linear over a fixed time, or an
+/// ease-in-out over a fixed time. The graphs draw their own frames from it on the shared
+/// `ChartClock`, instead of SwiftUI animating them at the display's full rate.
+///
+/// 0.7.7 (FR-A12): The y range used to follow the original's spring (stiffness 100, damping
+/// 7), which overshot and wobbled; the user found it ugly. It now eases: a cubic from rest
+/// (smoothstep) that starts gently, glides and settles without overshoot. A move that starts
+/// while another is under way keeps its current speed (clamped so it cannot overshoot), so a
+/// change of target never jerks.
 struct Motion: Equatable {
-    enum Curve: Equatable { case linear(TimeInterval), spring }
+    /// How long the y range takes to ease to a new range.
+    static let yAxisDuration: TimeInterval = 0.9
+
+    enum Curve: Equatable { case linear(TimeInterval), ease(TimeInterval) }
 
     let curve: Curve
     private(set) var target: [Double]
     private var from: [Double]
+    /// Speed at `start`, in value per second (ease only).
     private var velocity: [Double]
     private var start: TimeInterval = -.infinity
-
-    // Spring constants: decay = damping / 2, wd = sqrt(stiffness - decay^2).
-    private static let decay = 3.5
-    private static let stiffness = 100.0
-    private static let wd = (stiffness - decay * decay).squareRoot()
 
     init(_ curve: Curve, value: [Double]) {
         self.curve = curve
@@ -123,8 +127,7 @@ struct Motion: Equatable {
 
     private var duration: TimeInterval {
         switch curve {
-        case .linear(let seconds): return seconds
-        case .spring: return 2.2   // e^(-3.5 * 2.2) < 0.05 % left
+        case .linear(let seconds), .ease(let seconds): return seconds
         }
     }
 
@@ -134,28 +137,24 @@ struct Motion: Equatable {
     func value(at time: TimeInterval) -> [Double] {
         let elapsed = time - start
         guard elapsed < duration else { return target }
-        let t = max(elapsed, 0)
+        let u = max(elapsed, 0) / duration
         switch curve {
-        case .linear(let seconds):
-            let f = t / seconds
-            return zip(from, target).map { $0 + ($1 - $0) * f }
-        case .spring:
-            let damp = exp(-Self.decay * t), c = cos(Self.wd * t), s = sin(Self.wd * t)
-            return target.indices.map { i in
-                let x0 = from[i] - target[i], v0 = velocity[i]
-                return target[i] + damp * (x0 * c + (v0 + Self.decay * x0) / Self.wd * s)
-            }
+        case .linear:
+            return zip(from, target).map { $0 + ($1 - $0) * u }
+        case .ease(let seconds):
+            // Cubic Hermite: from `from` at speed `velocity` to `target` at rest.
+            let u2 = u * u, u3 = u2 * u
+            let h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = 3 * u2 - 2 * u3
+            return target.indices.map { i in h00 * from[i] + h10 * seconds * velocity[i] + h01 * target[i] }
         }
     }
 
     private func speed(at time: TimeInterval) -> [Double] {
-        let t = time - start
-        guard t >= 0, t < duration, case .spring = curve else { return target.map { _ in 0 } }
-        let damp = exp(-Self.decay * t), c = cos(Self.wd * t), s = sin(Self.wd * t)
-        return target.indices.map { i in
-            let x0 = from[i] - target[i], v0 = velocity[i]
-            return damp * (v0 * c - (Self.decay * v0 + Self.stiffness * x0) / Self.wd * s)
-        }
+        let elapsed = time - start
+        guard elapsed >= 0, elapsed < duration, case .ease(let seconds) = curve else { return target.map { _ in 0 } }
+        let u = elapsed / seconds, u2 = u * u
+        let d00 = 6 * u2 - 6 * u, d10 = 3 * u2 - 4 * u + 1, d01 = 6 * u - 6 * u2
+        return target.indices.map { i in (d00 * from[i] + d01 * target[i]) / seconds + d10 * velocity[i] }
     }
 
     /// Heads for `newTarget` from wherever the motion is at `time`; jumps there when not
@@ -164,7 +163,15 @@ struct Motion: Equatable {
         guard newTarget != target else { return }
         if animated, newTarget.count == target.count {
             let current = value(at: time)
-            velocity = speed(at: time)
+            let speeds = speed(at: time)
+            // Keep the speed only toward the new target, and at most what a cubic can carry
+            // without passing it (3 x distance over the duration).
+            velocity = newTarget.indices.map { i in
+                let distance = newTarget[i] - current[i]
+                guard distance != 0, speeds[i] * distance > 0 else { return 0 }
+                let limit = 3 * abs(distance) / duration
+                return distance > 0 ? min(speeds[i], limit) : max(speeds[i], -limit)
+            }
             from = current
             start = time
         } else {
@@ -187,7 +194,7 @@ final class ChartClock {
     static let framesPerSecond: Float = 30
     static var now: TimeInterval { Date.timeIntervalSinceReferenceDate }
 
-    /// The time of the current frame, for SwiftUI views that move (the grid during a spring).
+    /// The time of the current frame, for SwiftUI views that move (the grid while the y range eases).
     private(set) var time: TimeInterval = ChartClock.now
 
     @ObservationIgnored private var until: TimeInterval = 0
@@ -253,7 +260,7 @@ struct HistoryChart: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var x = Motion(.linear(1), value: [0, 0])
-    @State private var y = Motion(.spring, value: [0, 1])
+    @State private var y = Motion(.ease(Motion.yAxisDuration), value: [0, 1])
 
     /// The x axis as `x = time * scale + offset`, in plot widths: the second-oldest sample at 0
     /// and the newest at 1 (the original's dataXScale and xOffset). Zero until there are three
@@ -267,7 +274,7 @@ struct HistoryChart: View {
 
     /// The y axis: the data's range, at least `minimumSpan`, with a quarter of headroom, never
     /// below zero for data that is not, and widened to whole grid steps. Snapping to the grid
-    /// keeps the axis still while the data moves inside it; it springs only when the data
+    /// keeps the axis still while the data moves inside it; it eases only when the data
     /// crosses a grid line.
     private var yScale: (range: [Double], step: Double)? {
         var low = Double.infinity, high = -Double.infinity
@@ -311,7 +318,7 @@ struct HistoryChart: View {
     }
 }
 
-/// A history graph: the grid in SwiftUI (it follows the clock only while the y range springs)
+/// A history graph: the grid in SwiftUI (it follows the clock only while the y range eases)
 /// and the lines in Core Animation layers that the clock moves every frame.
 private struct HistoryFrame: View {
     let x: Motion
@@ -332,7 +339,7 @@ private struct HistoryFrame: View {
     }
 }
 
-/// The grid at the clock's time while the y range springs, at its target otherwise (then it
+/// The grid at the clock's time while the y range eases, at its target otherwise (then it
 /// does not read the clock and is not redrawn on the frames of the x glide).
 private struct HistoryGridFrame: View {
     let y: Motion
@@ -355,7 +362,7 @@ private func historyPlotRect(_ size: CGSize) -> CGRect {
 }
 
 /// Grid lines and their labels. Equatable, so it redraws only when the y range moves (a
-/// spring), not on every frame of the x glide.
+/// ease), not on every frame of the x glide.
 private struct HistoryGrid: View, Equatable {
     struct Tick: Equatable { let value: Double; let label: String }
 
@@ -367,7 +374,7 @@ private struct HistoryGrid: View, Equatable {
     static func ticks(low: Double, high: Double, step: Double, format: (Double) -> String) -> [Tick] {
         guard step > 0, high > low else { return [] }
         var result: [Tick] = []
-        // One step beyond each edge, so labels fade out instead of popping during a spring.
+        // One step beyond each edge, so labels fade out instead of popping while the range eases.
         var value = ((low / step).rounded(.up) - 1) * step
         while value <= high + step, result.count < 24 {
             result.append(Tick(value: value, label: format(abs(value) < step * 1e-6 ? 0 : value)))
@@ -492,7 +499,7 @@ private final class HistoryLinesView: ChartLayerView {
     private var series: [PowerToolModel.Series] = []
     private var colors: [Color] = []
     private var x = Motion(.linear(1), value: [0, 0])
-    private var y = Motion(.spring, value: [0, 1])
+    private var y = Motion(.ease(Motion.yAxisDuration), value: [0, 1])
 
     /// Clips the lines to the plot (the oldest sample sits off its left edge).
     private let clip = CALayer()
