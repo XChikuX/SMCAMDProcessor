@@ -94,6 +94,14 @@ enum PrivilegedHelper {
         return .unavailable
     }
 
+    /// 0.7.7 (FR-AS10): Sends one command only to a helper of this version that is already
+    /// running: never installs it and never asks for a password. For reads the user did not ask
+    /// for. Socket calls only (no shared state), so it may run off the main thread.
+    static func sendIfRunning(_ line: String) -> Reply {
+        guard let running = runningVersion(), running >= protocolVersion else { return .unavailable }
+        return request(line)
+    }
+
     private static func makeAddress() -> sockaddr_un {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)

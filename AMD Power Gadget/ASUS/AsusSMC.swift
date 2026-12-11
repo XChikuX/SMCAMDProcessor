@@ -463,6 +463,20 @@ final class AsusSMC {
         }
     }
 
+    private static var muxCheckSent = false
+
+    /// 0.7.7 (FR-AS10): The kext reads the MUX only during a request. When it has not read it
+    /// since boot, ask for a check (GPUC 2, which switches nothing) once per launch, through an
+    /// installed helper only, so GPU Mode shows the right mode without a boot argument and
+    /// without a password prompt.
+    func readMuxIfNeeded() {
+        guard hasGpuSwitch, !Self.muxCheckSent,
+              let status = readGpuStatus(), status.mux == .notRead, !status.isBusy else { return }
+        Self.muxCheckSent = true
+        let line = "ASMC \(Self.keyGpuControl) " + AsusSMCPrivilegedWrite.encodeHex([AsusGpuStatus.Request.check.rawValue])
+        DispatchQueue.global(qos: .utility).async { _ = PrivilegedHelper.sendIfRunning(line) }
+    }
+
     /// Starts a dGPU request. It runs on the kext's thread; GPUS reports progress and the result.
     func requestGpu(_ request: AsusGpuStatus.Request) -> Outcome {
         guard hasGpuSwitch else {

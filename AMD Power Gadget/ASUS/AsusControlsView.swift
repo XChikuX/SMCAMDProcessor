@@ -10,8 +10,9 @@
 //
 //  0.7.7 (FR-AS10): A GPU Mode section for AsusSMC 1.4.6/1.4.7: three buttons in the manner
 //  of Armoury Crate (icons drawn here). Ultimate and Hybrid show the MUX (read only; there is
-//  no MUX write, see AsusSMC.swift), Eco is the dGPU power switch (GPUC/GPUS). Hidden until the
-//  MUX is known. "Off" asks for confirmation; the kext's own guards decide whether it runs.
+//  no MUX write, see AsusSMC.swift), Eco is the dGPU power switch (GPUC/GPUS). The app asks the
+//  kext to read the MUX once per launch (AsusSMC.readMuxIfNeeded), so no boot argument is
+//  needed. "Off" asks for confirmation; the kext's own guards decide whether it runs.
 //
 
 import Charts
@@ -63,6 +64,7 @@ final class AsusControlsModel {
         if asus.hasChargeLimit { showChargeLimit(asus.readChargeLimit()) }
         if asus.hasFanCurve { loadCurves(for: selectedFan) }
         bootMux = asus.readMuxKey()
+        asus.readMuxIfNeeded()
         updateLive()
     }
 
@@ -103,11 +105,8 @@ final class AsusControlsModel {
         return bootMux ?? gpuStatus?.mux
     }
 
-    /// The mode to show, nil to hide the section: the MUX was not read and the dGPU is on.
-    var gpuMode: GpuMode? {
-        let mode = GpuMode(status: gpuStatus, mux: mux)
-        return mode == .unknown ? nil : mode
-    }
+    /// The mode to highlight; .unknown (none highlighted) until the kext has read the MUX.
+    var gpuMode: GpuMode { GpuMode(status: gpuStatus, mux: mux) }
 
     func requestGpu(_ request: AsusGpuStatus.Request) {
         let sequence = gpuStatus?.sequence
@@ -255,7 +254,7 @@ struct AsusControlsView: View {
             AsusLiveSection(model: model)
             chargeSection
             curveSection
-            if model.gpuMode != nil {
+            if model.asus.hasGpuSwitch || model.asus.hasMuxKey {
                 AsusGraphicsSection(model: model)
             }
         }
@@ -492,29 +491,28 @@ private struct AsusLiveSection: View {
 }
 
 /// 0.7.7 (FR-AS10): The GPU mode as three buttons, in their own view so the 1 s status poll
-/// redraws only these. Shown only once the MUX is known (or the dGPU is off).
+/// redraws only these. Shown whenever AsusSMC has the GPU keys.
 private struct AsusGraphicsSection: View {
     let model: AsusControlsModel
     @State private var confirmsOff = false
 
     var body: some View {
-        if let mode = model.gpuMode {
-            let status = model.gpuStatus
-            Section(NSLocalizedString("GPU Mode", comment: "ASUS window section title")) {
-                GpuModeTiles(mode: mode,
-                             canSwitchOff: status?.canSwitchOff ?? false,
-                             canSwitchOn: status?.canSwitchOn ?? false,
-                             isBusy: status?.isBusy ?? false,
-                             switchOff: { confirmsOff = true },
-                             switchOn: { model.requestGpu(.on) })
-            }
-            .alert(NSLocalizedString("Switch the dGPU Off?", comment: "Confirmation title for switching the dGPU off"),
-                   isPresented: $confirmsOff) {
-                Button(NSLocalizedString("Cancel", comment: "Button cancelling the dGPU switch-off"), role: .cancel) {}
-                Button(NSLocalizedString("Switch Off", comment: "Button confirming the dGPU switch-off"), role: .destructive) { model.requestGpu(.off) }
-            } message: {
-                Text(NSLocalizedString("It stays off after a restart. Disable NootRX first, or macOS may not start.", comment: "Confirmation message for switching the dGPU off"))
-            }
+        let mode = model.gpuMode
+        let status = model.gpuStatus
+        Section(NSLocalizedString("GPU Mode", comment: "ASUS window section title")) {
+            GpuModeTiles(mode: mode,
+                         canSwitchOff: status?.canSwitchOff ?? false,
+                         canSwitchOn: status?.canSwitchOn ?? false,
+                         isBusy: status?.isBusy ?? false,
+                         switchOff: { confirmsOff = true },
+                         switchOn: { model.requestGpu(.on) })
+        }
+        .alert(NSLocalizedString("Switch the dGPU Off?", comment: "Confirmation title for switching the dGPU off"),
+               isPresented: $confirmsOff) {
+            Button(NSLocalizedString("Cancel", comment: "Button cancelling the dGPU switch-off"), role: .cancel) {}
+            Button(NSLocalizedString("Switch Off", comment: "Button confirming the dGPU switch-off"), role: .destructive) { model.requestGpu(.off) }
+        } message: {
+            Text(NSLocalizedString("It stays off after a restart. Disable NootRX first, or macOS may not start.", comment: "Confirmation message for switching the dGPU off"))
         }
     }
 }
