@@ -344,7 +344,8 @@ struct SpeedStepBar: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    /// Tinted while boost is on; the label says so too, so the state is not carried by colour.
+    /// Gold while boost is on, as in the original app; the label says so too, so the state is not
+    /// carried by colour.
     private var boostButton: some View {
         Button {
             model.setBoost(!model.cpbEnabled)
@@ -353,18 +354,19 @@ struct SpeedStepBar: View {
                                    : NSLocalizedString("Boost Off", comment: "Speed bar: Core Performance Boost is off"),
                   systemImage: model.cpbEnabled ? "bolt.fill" : "bolt.slash")
                 .font(.callout.weight(.semibold))
-                .foregroundStyle(model.cpbEnabled ? Pastel.onAccent : Color.primary)
+                .foregroundStyle(model.cpbEnabled ? Pastel.onGold : Color.primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
                 .background {
                     if model.cpbEnabled {
-                        Capsule().fill(Pastel.accent)
+                        Capsule().fill(LinearGradient(colors: [Pastel.gold.opacity(0.92), Pastel.gold],
+                                                      startPoint: .top, endPoint: .bottom))
                     }
                 }
                 .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .glassEffect(model.cpbEnabled ? .regular.tint(Pastel.peach.opacity(0.8)).interactive() : .regular.interactive(), in: .capsule)
+        .glassEffect(model.cpbEnabled ? .regular.tint(Pastel.gold.opacity(0.8)).interactive() : .regular.interactive(), in: .capsule)
         .help(NSLocalizedString("Toggle Core Performance Boost. Admin access required.", comment: "Tooltip of the boost button"))
         .accessibilityLabel(NSLocalizedString("Core Performance Boost", comment: "Accessibility label of the boost button"))
         .accessibilityValue(model.cpbEnabled ? NSLocalizedString("On", comment: "Toggle state") : NSLocalizedString("Off", comment: "Toggle state"))

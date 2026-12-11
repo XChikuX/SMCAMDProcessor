@@ -106,6 +106,10 @@ enum Pastel {
     static let link     = dynamic(light: 0x2D68C4, dark: 0x9DC3F5, contrastLight: 0x1A4A9A, contrastDark: 0xCFE2FF)
     /// Text on `accent`.
     static let onAccent = dynamic(light: 0xFFFFFF, dark: 0xFFFFFF)
+    /// 0.7.7 (FR-A12): Boost on, gold as in the original app (which used system yellow).
+    static let gold = dynamic(light: 0xE8A317, dark: 0xF5C542)
+    /// Text on gold: dark, so it reads on the bright yellow in both appearances.
+    static let onGold = dynamic(light: 0x3A2A00, dark: 0x2B2000)
 
     /// Card surface: neutral grey with the faintest cool cast.
     static let surface  = dynamic(light: 0xF7F4EC, dark: 0x2A2B31, contrastLight: 0xFFFFFF, contrastDark: 0x1A1A1A)

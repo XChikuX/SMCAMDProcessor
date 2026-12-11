@@ -19,7 +19,12 @@ final class AsusControlViewController: NSHostingController<AsusControlsView>, NS
     private let model: AsusControlsModel
 
     static func launch(forceFocus: Bool = false) {
-        if let vc = activeSelf, let window = vc.view.window {
+        // 0.7.7 (FR-A12): One window. It is checked through the window controller, which is set
+        // as soon as the window exists; activeSelf is set only once the view has loaded, so
+        // clicks in quick succession (the status item, the menu) used to open a second window.
+        if let window = windowController?.window {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            NSApp.activate()
             window.makeKeyAndOrderFront(nil)
             if forceFocus { window.orderFrontRegardless() }
             return

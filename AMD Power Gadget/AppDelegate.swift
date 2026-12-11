@@ -78,6 +78,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     
+    /// 0.7.7 (FR-A12): Clicking the Dock icon (or opening the app again) shows the main window
+    /// when no window is visible, instead of doing nothing; with one open it is left alone.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { PowerToolViewController.launch(forceFocus: true) }
+        return true
+    }
+
     func applicationDidFinishLaunching(_ aNotification: Notification) {
         
         // 0.7.7 (FR-A12): "usetranslucency" is gone with the "Use Aqua Translucent" menu item;

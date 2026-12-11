@@ -27,6 +27,9 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
     @IBOutlet weak var chipIntelLabel: NSTextField!
     
     static var activeSelf : SystemMonitorViewController?
+    /// 0.7.7 (FR-A12): The open window's controller, set as soon as it is created (activeSelf
+    /// waits for viewDidLoad), so a second click brings it forward instead of opening another.
+    private static var openController: NSWindowController?
     static func launch(forceFocus: Bool = false) {
         // 0.7.7 (FR-A11): ASUS laptops have no Super I/O fan chip (the probe answers chip ID
         // FF and the table stays empty); their fans are in ASUS Controls.
@@ -34,11 +37,15 @@ class SystemMonitorViewController: NSViewController, NSTableViewDelegate, NSTabl
             AsusControlViewController.launch(forceFocus: true)
             return
         }
-        if let vc = SystemMonitorViewController.activeSelf {
-            vc.view.window?.orderFrontRegardless()
+        if let window = openController?.window ?? activeSelf?.view.window, window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            if forceFocus { window.orderFrontRegardless() }
         } else {
             let mainStoryboard = NSStoryboard.init(name: NSStoryboard.Name("Main"), bundle: nil)
             let controller = mainStoryboard.instantiateController(withIdentifier: NSStoryboard.SceneIdentifier("SystemMonitor")) as! NSWindowController
+            openController = controller
             controller.showWindow(self)
             
             if forceFocus {controller.window?.orderFrontRegardless()}
@@ -231,6 +238,7 @@ extension SystemMonitorViewController: NSWindowDelegate {
         timer?.invalidate()
         timer = nil
         SystemMonitorViewController.activeSelf = nil
+        SystemMonitorViewController.openController = nil
         AppDelegate.updateDockIcon()
     }
 }
