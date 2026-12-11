@@ -195,10 +195,11 @@ struct TemperatureCard: View {
                    symbol: "thermometer.medium",
                    tint: Pastel.rose,
                    value: model.temperature.map { String(format: NSLocalizedString("%.1f °C", comment: "Temperature reading"), $0) } ?? "–",
-                   detail: model.gpuTemperature.map { String(format: NSLocalizedString("GPU %.0f °C", comment: "GPU temperature reading"), $0) } ?? "") {
-            // 0.7.7 (FR-A13): CPU, and the GPU when its driver reports a temperature.
+                   detail: model.gpuTemperatures.map { String(format: NSLocalizedString("%@ %.0f °C", comment: "GPU temperature reading: label and value"), $0.label, $0.celsius) }
+                                                .joined(separator: "  ·  ")) {
+            // 0.7.7 (FR-A13, FR-A14): CPU, and each GPU whose driver reports a temperature.
             let history = model.temperatureHistory
-            let colors = [Pastel.rose, Pastel.sky]
+            let colors = [Pastel.rose, Pastel.sky, Pastel.mint, Pastel.lavender]
             HistoryChart(series: history, colors: colors,
                          title: NSLocalizedString("Temperature", comment: "Title of the temperature graph"),
                          minimumSpan: 6,

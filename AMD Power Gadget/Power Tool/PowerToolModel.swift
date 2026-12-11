@@ -44,7 +44,7 @@ final class PowerToolModel {
 
     struct Series: Identifiable {
         let id: String
-        let name: String
+        var name: String
         var points: [Point] = []
     }
 
@@ -83,8 +83,11 @@ final class PowerToolModel {
     private(set) var peakFrequency: Float = 0          // MHz, highest core over the last second
     private(set) var instructionsPerSecond: UInt64 = 0
     private(set) var temperature: Double?
-    /// 0.7.7 (FR-A13): The discrete GPU's temperature, from its driver; nil without one.
-    private(set) var gpuTemperature: Double?
+    /// 0.7.7 (FR-A13, FR-A14): Each GPU's temperature from its driver, in the order of `gpus`;
+    /// empty when no driver reports one.
+    private(set) var gpuTemperatures: [GPUReading] = []
+    /// The graphics processors macOS shows, found at launch (integrated first).
+    private(set) var gpus: [GPU] = []
     private(set) var power: Double?
     private(set) var meanFrequency: Double?
     private(set) var maxFrequency: Double?
@@ -161,8 +164,10 @@ final class PowerToolModel {
             fanHistory = [Series(id: "fan", name: NSLocalizedString("Fastest fan", comment: "Fan series: fastest Super I/O fan"))]
         }
 
-        if Self.readGPUTemperature() != nil {
-            temperatureHistory.append(Series(id: "gpuTemp", name: NSLocalizedString("GPU", comment: "Temperature series: discrete GPU")))
+        // 0.7.7 (FR-A14): One temperature line per GPU whose driver reports one.
+        gpus = GPU.findAll()
+        for gpu in gpus where gpu.readTemperature() != nil {
+            temperatureHistory.append(Series(id: "gpu\(gpu.id)", name: gpu.label))
         }
 
         buildSystemInfo()
@@ -301,31 +306,45 @@ final class PowerToolModel {
 
     // MARK: - GPU temperature
 
-    /// 0.7.7 (FR-A13): Once a second. The reading disappears while the dGPU is off (Eco).
+    /// 0.7.7 (FR-A13, FR-A14): Once a second, per GPU line. A reading disappears while its GPU
+    /// is off (Eco) or has no driver.
     private func sampleGPU(time: Double) {
+        gpuScanCountdown -= 1
+        if gpuScanCountdown <= 0 {
+            gpuScanCountdown = Self.gpuScanSeconds
+            rescanGPUs()
+        }
         guard temperatureHistory.count > 1 else { return }
-        let celsius = Self.readGPUTemperature()
-        if gpuTemperature != celsius { gpuTemperature = celsius }
-        if let celsius { append(&temperatureHistory[1], celsius, time) }
+        var readings: [GPUReading] = []
+        for index in 1..<temperatureHistory.count {
+            let id = temperatureHistory[index].id
+            guard let gpu = gpus.first(where: { "gpu\($0.id)" == id }), let celsius = gpu.readTemperature() else { continue }
+            readings.append(GPUReading(label: gpu.label, celsius: celsius))
+            append(&temperatureHistory[index], celsius, time)
+        }
+        if gpuTemperatures != readings { gpuTemperatures = readings }
     }
 
-    /// The GPU temperature the graphics driver publishes in IORegistry (an IOAccelerator's
-    /// "PerformanceStatistics", key "Temperature(C)"), the hottest one when there are several.
-    /// No root and no firmware call, so it is cheap; nil when no driver reports one.
-    static func readGPUTemperature() -> Double? {
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return nil }
-        defer { IOObjectRelease(iterator) }
-        var hottest: Double?
-        while case let service = IOIteratorNext(iterator), service != 0 {
-            defer { IOObjectRelease(service) }
-            guard let stats = IORegistryEntryCreateCFProperty(service, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?
-                    .takeRetainedValue() as? [String: Any],
-                  let value = (stats["Temperature(C)"] as? NSNumber)?.doubleValue,
-                  value > 0, value < 150 else { continue }
-            hottest = max(hottest ?? value, value)
+    /// 0.7.7 (FR-A14): GPUs come and go while the app runs: the dGPU is switched off and on
+    /// (Eco), and with AMDRadeonRembrandtHook the iGPU can run next to the dGPU. Every few
+    /// seconds the GPU list is read again; a GPU that now reports a temperature gets its line,
+    /// lines are relabelled (GPU -> iGPU / dGPU) and the inspector rows are rebuilt. A line
+    /// whose GPU went away keeps its history and stops growing.
+    private static let gpuScanSeconds = 10
+    private var gpuScanCountdown = PowerToolModel.gpuScanSeconds
+
+    private func rescanGPUs() {
+        let found = GPU.findAll()
+        guard found != gpus else { return }
+        gpus = found
+        for gpu in found {
+            if let index = temperatureHistory.firstIndex(where: { $0.id == "gpu\(gpu.id)" }) {
+                if temperatureHistory[index].name != gpu.label { temperatureHistory[index].name = gpu.label }
+            } else if gpu.readTemperature() != nil {
+                temperatureHistory.append(Series(id: "gpu\(gpu.id)", name: gpu.label))
+            }
         }
-        return hottest
+        buildSystemInfo()
     }
 
     private func append(_ series: inout Series, _ value: Double, _ time: Double) {
@@ -589,6 +608,17 @@ final class PowerToolModel {
                     value: processor.AMDRyzenCPUPowerManagementVersion),
             InfoRow(id: "supported", label: NSLocalizedString("CPU Supported", comment: "System info row"), value: supported)
         ]
+        // 0.7.7 (FR-A14): One row per GPU macOS shows (iGPU and dGPU on a hybrid laptop), in
+        // place of the driver's single graphics string.
+        if !gpus.isEmpty, let index = systemInfo.firstIndex(where: { $0.id == "gpu" }) {
+            let rows = gpus.map { gpu in
+                InfoRow(id: "gpu\(gpu.id)",
+                        label: gpus.count == 1 ? NSLocalizedString("Graphics", comment: "System info row") : gpu.label,
+                        value: gpu.hasDriver ? gpu.name
+                                             : String(format: NSLocalizedString("%@ (no driver)", comment: "System info: a GPU no driver runs"), gpu.name))
+            }
+            systemInfo.replaceSubrange(index...index, with: rows)
+        }
     }
 
     // MARK: - Formatting
@@ -602,3 +632,107 @@ final class PowerToolModel {
         return "\(rounded)\(units[exponent - 1])"
     }
 }
+
+
+// MARK: - Graphics processors
+
+/// 0.7.7 (FR-A14): A GPU's temperature at one moment, for the Temperature card.
+struct GPUReading: Equatable {
+    let label: String
+    let celsius: Double
+}
+
+/// 0.7.7 (FR-A14): A graphics processor macOS shows: a PCI display device (class 03h). Read from
+/// IORegistry without root. Integrated or discrete is decided by the device's own PCI IDs (its
+/// "compatible" names), because kexts may rewrite "device-id": AMDRadeonRembrandtHook reports
+/// the Rembrandt iGPU as 73FF, the same id often injected for a Navi 22 dGPU. A GPU hidden with
+/// disable-gpu is no longer a display device and is left out.
+struct GPU: Equatable, Identifiable {
+    /// IORegistry entry id of the PCI device.
+    let id: UInt64
+    let name: String
+    let isIntegrated: Bool
+    /// "GPU" when it is the only one, else "iGPU" or "dGPU".
+    var label: String
+    /// A graphics driver (an IOAccelerator) runs it.
+    let hasDriver: Bool
+
+    /// AMD APU graphics (vendor 1002): Raven, Picasso, Renoir, Lucienne, Cezanne, Barcelo,
+    /// Rembrandt, Raphael, Mendocino, Phoenix.
+    private static let amdIntegratedDevices: Set<String> = [
+        "15dd", "15d8", "1636", "164c", "1638", "15e7", "1681", "164d", "164e", "1506", "15bf", "15c8",
+    ]
+
+    static func findAll() -> [GPU] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var found: [GPU] = []
+        while case let device = IOIteratorNext(iterator), device != 0 {
+            defer { IOObjectRelease(device) }
+            guard let classCode = uint32Property(device, "class-code"), (classCode >> 16) & 0xff == 0x03 else { continue }
+            var entryID: UInt64 = 0
+            IORegistryEntryGetRegistryEntryID(device, &entryID)
+            let compatible = stringsProperty(device, "compatible").map { $0.lowercased() }
+            let integrated = compatible.contains { name in
+                guard name.hasPrefix("pci1002,") else { return false }
+                return amdIntegratedDevices.contains(String(name.dropFirst("pci1002,".count)).prefix(4).lowercased())
+            }
+            let name = stringsProperty(device, "model").first
+                ?? stringsProperty(device, "ATY,DeviceName").first.map { "AMD Radeon " + $0 }
+                ?? NSLocalizedString("Graphics", comment: "Name of a GPU that reports no model")
+            found.append(GPU(id: entryID, name: name, isIntegrated: integrated, label: "", hasDriver: accelerator(below: device) != nil))
+        }
+        found.sort { $0.isIntegrated && !$1.isIntegrated }
+        let mixed = found.contains(where: \.isIntegrated) && found.contains(where: { !$0.isIntegrated })
+        for index in found.indices {
+            found[index].label = !mixed ? NSLocalizedString("GPU", comment: "Label of the only GPU")
+                : found[index].isIntegrated ? NSLocalizedString("iGPU", comment: "Label of the integrated GPU")
+                : NSLocalizedString("dGPU", comment: "Label of the discrete GPU")
+        }
+        return found
+    }
+
+    /// The temperature its driver publishes ("PerformanceStatistics", "Temperature(C)"), nil
+    /// without a driver or reading.
+    func readTemperature() -> Double? {
+        guard let matching = IORegistryEntryIDMatching(id) else { return nil }
+        let device = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard device != 0 else { return nil }
+        defer { IOObjectRelease(device) }
+        guard let accelerator = Self.accelerator(below: device) else { return nil }
+        defer { IOObjectRelease(accelerator) }
+        guard let stats = IORegistryEntryCreateCFProperty(accelerator, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? [String: Any],
+              let value = (stats["Temperature(C)"] as? NSNumber)?.doubleValue,
+              value > 0, value < 150 else { return nil }
+        return value
+    }
+
+    /// The first IOAccelerator below a PCI device (retained; the caller releases it).
+    private static func accelerator(below device: io_registry_entry_t) -> io_registry_entry_t? {
+        var iterator: io_iterator_t = 0
+        guard IORegistryEntryCreateIterator(device, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            if IOObjectConformsTo(entry, "IOAccelerator") != 0 { return entry }
+            IOObjectRelease(entry)
+        }
+        return nil
+    }
+
+    private static func uint32Property(_ entry: io_registry_entry_t, _ key: String) -> UInt32? {
+        guard let data = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? Data, data.count >= 4 else { return nil }
+        return data.prefix(4).enumerated().reduce(UInt32(0)) { $0 | (UInt32($1.element) << (8 * UInt32($1.offset))) }
+    }
+
+    /// A property as strings: a CFString, or NUL-separated strings in a CFData.
+    private static func stringsProperty(_ entry: io_registry_entry_t, _ key: String) -> [String] {
+        let value = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        if let text = value as? String { return text.isEmpty ? [] : [text] }
+        guard let data = value as? Data else { return [] }
+        return data.split(separator: 0).compactMap { String(bytes: $0, encoding: .utf8) }.filter { !$0.isEmpty }
+    }
+}
+
